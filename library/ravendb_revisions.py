@@ -6,13 +6,14 @@ from ansible.module_utils.ravendb_client import request
 
 
 def seconds_to_hms(secs):
-    """Encode an integer number of seconds as Raven's 'hh:mm:ss' string."""
+    """Encode seconds as a .NET TimeSpan string: 'hh:mm:ss', or 'd.hh:mm:ss' from one day on
+    (TimeSpan.Parse rejects hours over 23, so 30 days must be '30.00:00:00', not '720:00:00')."""
     secs = int(secs)
-    hours = secs // 3600
-    remainder = secs % 3600
-    minutes = remainder // 60
-    seconds = remainder % 60
-    return "%02d:%02d:%02d" % (hours, minutes, seconds)
+    days, rest = divmod(secs, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    hms = "%02d:%02d:%02d" % (hours, minutes, seconds)
+    return "%d.%s" % (days, hms) if days else hms
 
 
 def build_simple_body(minimum_revisions):
@@ -35,10 +36,17 @@ def build_per_collection_body(default_keep, default_max_age_secs, collections_co
 
     collections = {}
     for name, cfg in collections_config.items():
+        # keep / max_age_secs: None = no limit of that kind (null).  max_age_secs 0 = "00:00:00",
+        # as before.  max_delete_upon_update: at most this many revisions deleted per write.
+        age = cfg.get("max_age_secs", 0)
         collections[name] = {
-            "MinimumRevisionsToKeep": cfg["keep"],
-            "MinimumRevisionAgeToKeep": seconds_to_hms(cfg["max_age_secs"]),
-            "Disabled": False,
+            "MinimumRevisionsToKeep": cfg.get("keep"),
+            "MinimumRevisionAgeToKeep": None if age is None else seconds_to_hms(age),
+            "MaximumRevisionsToDeleteUponDocumentUpdate": cfg.get("max_delete_upon_update"),
+            # disabled: writes create no revision and delete none; existing revisions stay
+            "Disabled": bool(cfg.get("disabled", False)),
+            # deleting a document deletes all its revisions (a revision tombstone for each)
+            "PurgeOnDelete": bool(cfg.get("purge_on_delete", False)),
         }
 
     return {"Default": default, "Collections": collections}
