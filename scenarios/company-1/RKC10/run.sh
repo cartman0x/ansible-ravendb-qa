@@ -5,9 +5,9 @@
 #   <v_new>        the .deb under test, e.g. builds/raven-pr12345.deb
 #
 # RKC5 (several databases cleaning up at once, measured) on databases that do NOT fit in memory:
-# ~24 GB of data in a container capped at RKC10_MEMORY (default 8g), on a disk capped like a cloud
-# volume (1500 IOPS, 100 MB/s -- rkc5_io_iops / rkc5_io_mbps).  See RKC10/vars.yml.
-#   RKC10_MEMORY=4g scenarios/company-1/RKC10/run.sh 6.2.20 builds/raven-prNNN.deb   # tighter
+# ~12 GB of data (3 dbs) in a container capped at RKC10_MEMORY (default 8g), on a disk capped like a
+# cloud volume (AWS gp3 baseline: 3000 IOPS, 125 MB/s -- rkc5_io_iops / rkc5_io_mbps).  See RKC10/vars.yml.
+#   RKC10_MEMORY=6g scenarios/company-1/RKC10/run.sh 6.2.20 builds/raven-prNNN.deb   # tighter
 #
 # WARNING: the first step tears down the lab (every container). Do not run it while another
 # test uses the lab.
@@ -24,6 +24,7 @@ V62="${POS[0]:-}"; V_NEW="${POS[1]:-}"
 [[ "$V62" =~ ^6\.2\.[0-9]+$ ]] || { echo "ERROR: v62_version must look like 6.2.N (got '$V62')"; exit 2; }
 
 cd "$(dirname "$0")/../../.."
+. scenarios/company-1/rkc-common/crash_check.sh   # on exit: did RavenDB crash? (OOM, restart, serious exception)
 [[ "$V_NEW" = /* ]] || V_NEW="$PWD/$V_NEW"
 [ -f "$V_NEW" ] || { echo "ERROR: $V_NEW not found"; exit 3; }
 NEW_ARGS=( -e @scenarios/company-1/rkc-common/lab.yml -e custom_build="$V_NEW" --skip-tags download )
