@@ -1,0 +1,41 @@
+# scenarios/company-1/RKC14/vars.yml -- inputs for seed54.yml and rkc14.yml (a database created
+# on 5.4, upgraded to 6.2, then to the build under test).  Every key can be overridden with -e.
+
+pc_node: "1a"
+pc_db: db_from54
+
+# Revisions policy (written on 5.4): Default keeps everything, Pruned keeps 3 -- every write past
+# 3 leaves a revision tombstone.  Tombstones written on 5.4 have no document id in them (6.0 added
+# it); the key cleanup skips those (RevisionsKeyCleaner.cs:481).
+pc_default_keep: 1000000
+pc_pruned_keep: 3
+pc_tombstone_cleanup_interval_min: 100000   # the tombstone cleaner's timer off; run by hand
+
+# Written on 5.4 by scripts/revisions_loader.py.
+#   att    -- revisions + attachments written on 5.4
+#   pruned -- ~50k revision tombstones in the 5.4 format
+#   binned -- 10 docs deleted on 5.4: only their revisions remain (the "revisions bin")
+pc_shapes_54:
+  - { name: att,    prefix: rkc14/att,    collection: Att,    docs: 20, revs: 100,  att_docs: 10, att_every: 20,  att_size: 4096 }
+  - { name: pruned, prefix: rkc14/pruned, collection: Pruned, docs: 20, revs: 2500, att_docs: 5,  att_every: 500, att_size: 2048 }
+  - { name: binned, prefix: rkc14/binned, collection: Binned, docs: 10, revs: 20 }
+pc_binned_prefix: rkc14/binned
+
+# Written on 6.2, on top.  The first two write MORE revisions to the same documents, so each of
+# them holds revisions from both versions (and Pruned gets 6.2-format tombstones next to the 5.4
+# ones).  No attachments here: the loader would write the same attachment names again.
+pc_shapes_62:
+  - { name: att-more,    prefix: rkc14/att,    collection: Att,    docs: 20, revs: 50 }
+  - { name: pruned-more, prefix: rkc14/pruned, collection: Pruned, docs: 20, revs: 2500 }
+  - { name: new,         prefix: rkc14/new,    collection: Att,    docs: 10, revs: 50 }
+
+# Run the tombstone cleaner while the key cleanup runs (rkc-common/run_key_cleanup.yml):
+#   required | optional | off
+pc_cleaner_during: required
+
+# The 5.4 fingerprints are handed from seed54.yml to rkc14.yml in this file on this machine.
+pc_handoff_file: /tmp/rkc14-from54.json
+
+# Loader tuning.
+pc_loader_threads: 8
+pc_loader_batch: 1000

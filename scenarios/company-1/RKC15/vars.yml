@@ -1,0 +1,86 @@
+# scenarios/company-1/RKC15/vars.yml -- inputs for rkc15.yml (operations while the key cleanup runs:
+# purge-on-delete, writes to collections with different revisions settings, and a restart).
+# Every key can be overridden with -e on the command line.
+
+pd_node: "1a"
+pd_db: db_busy
+
+# The cleanup walks documents in id order, so the ids decide WHEN it meets each group.  Walk order:
+#   0-gone62     Purge   deleted (purged) on 6.2, before the upgrade
+#   1-behind     Purge   deleted after the cleanup moved them                       } moment 1:
+#   1-early/<c>  each setting collection: written AFTER the cleanup                   } the cleanup is
+#   2-filler     no limit, never touched: keeps the cleanup busy                      } on the filler
+#   3-inprogress Purge   ONE big doc, deleted while the cleanup is on it, then RavenDB is restarted (moment 2)
+#   4-ahead      Purge   deleted before the cleanup reaches them; some written again right away (moment 1)
+#   4-late/<c>   each setting collection: written once at moment 1 -- nothing may be pruned yet
+#   5-keep       Purge   never deleted (control)
+# Purge has purge-on-delete: deleting a document deletes ALL its revisions at once -- the one deletion
+# that does not wait for the cleanup (RevisionsStorage.cs:606-607).
+pd_groups:
+  - { role: gone62,     prefix: rkc15/0-gone62,     collection: Purge,  docs: 2,  revs: 1000,   att_docs: 2,  att_every: 250 }
+  - { role: behind,     prefix: rkc15/1-behind,     collection: Purge,  docs: 10, revs: 1000,   att_docs: 10, att_every: 250 }
+  - { role: filler,     prefix: rkc15/2-filler,     collection: Filler, docs: 20, revs: 50000 }
+  - { role: inprogress, prefix: rkc15/3-inprogress, collection: Purge,  docs: 1,  revs: 200000, att_docs: 1,  att_every: 50000 }
+  - { role: ahead,      prefix: rkc15/4-ahead,      collection: Purge,  docs: 10, revs: 1000,   att_docs: 10, att_every: 250 }
+  - { role: keep,       prefix: rkc15/5-keep,       collection: Purge,  docs: 10, revs: 1000,   att_docs: 10, att_every: 250 }
+pd_att_size: 2048
+pd_early_prefix: rkc15/1-early      # + /<collection lower-case>/N
+pd_late_prefix: rkc15/4-late
+
+# Of the ahead docs, this many (the first ones) are written again right after their delete.
+pd_recreate_docs: 5
+pd_recreate_revs: 3
+
+# The collections with their own revisions setting.  Everything is written with NO limit, then each
+# collection gets its setting -- still on 6.2; a new setting deletes nothing until the next write.
+# Each has pd_docs_per_group early and late docs.  Revision count right after:
+#   expect_during      -- the late doc's write at moment 1 (the cleanup has not reached it: no pruning)
+#   expect_after_early -- an early doc's write after the cleanup (pruning applies)
+#   expect_after_late  -- the late doc's second write, after the cleanup (pruning catches up)
+#   config: keep (null = no count limit), max_age_secs (null = no age limit), max_delete_upon_update
+#   (at most this many deleted per write), disabled.  `config: null` = no setting: the Default applies.
+pd_collections:
+  # the Default: keep 5.  20 -> during 21 -> after 5
+  - { name: Plain,    revs: 20, config: null,
+      expect_during: 21, expect_after_early: 5,  expect_after_late: 5 }
+  # keep 10.  20 -> 21 -> 10
+  - { name: Keep10,   revs: 20, config: { keep: 10, max_age_secs: null },
+      expect_during: 21, expect_after_early: 10, expect_after_late: 10 }
+  # keep 3, at most 10 deleted per write.  50 -> 51;  early 51-10 = 41;  late 52-10 = 42
+  - { name: Capped,   revs: 50, config: { keep: 3, max_age_secs: null, max_delete_upon_update: 10 },
+      expect_during: 51, expect_after_early: 41, expect_after_late: 42 }
+  # no count limit; anything older than 1 s goes on the next write.  20 -> 21 -> only the new one: 1
+  - { name: AgeShort, revs: 20, config: { keep: null, max_age_secs: 1 },
+      expect_during: 21, expect_after_early: 1,  expect_after_late: 1 }
+  # keep 3, but nothing younger than 30 days goes -- and every revision is young.  20 -> 21 -> 21 / 22
+  - { name: AgeGuard, revs: 20, config: { keep: 3, max_age_secs: 2592000 },
+      expect_during: 21, expect_after_early: 21, expect_after_late: 22 }
+  # disabled: a write creates no revision and deletes none.  20 while enabled, then (6.2) one write --
+  # no revision -- and a FORCED revision (flag ForceCreated) -> 21, and 21 after every write.
+  # No count limit: a forced revision still applies "keep" -- with keep 20 it would prune one at once
+  # and stay at 20 (seen on 6.2.20, 2026-11-25).
+  - { name: Disabled, revs: 20, config: { keep: null, max_age_secs: null, disabled: true }, force_create: true,
+      expect_during: 21, expect_after_early: 21, expect_after_late: 21 }
+pd_default_keep: 5
+pd_docs_per_group: 5
+
+pd_no_limit: 1000000      # "no limit"
+pd_tombstone_cleanup_interval_min: 100000   # the tombstone cleaner's timer off; run by hand / by the trigger
+
+# Slow the disk right before the upgrade (rkc-common/io_cap.yml, as in RKC10) so the cleanup stays
+# long enough on the filler and on the in-progress doc for the trigger to act.  Lower = slower.
+# 0 and 0 = no cap.  The cap stays until the container is removed (the next run's teardown).
+pd_io_iops: 200
+pd_io_mbps: 20
+
+# How long the trigger may wait for its moments (and for the server after its restart).
+pd_trigger_timeout_secs: 3600
+
+# Revisions read back by change vector per request (the fingerprint module's cv_batch).
+pd_cv_batch: 100
+
+# Change-vector files on this machine (the in-progress doc alone has 200k).
+pd_cv_dir: /tmp/rkc15
+
+pd_loader_threads: 8
+pd_loader_batch: 1000

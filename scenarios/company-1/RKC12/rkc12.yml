@@ -1,0 +1,824 @@
+##################################################################################################
+# scenarios/company-1/RKC12/rkc12.yml -- restore a 6.2 SNAPSHOT backup on the build under test.
+# ONE node, Docker mode only (`docker exec`).
+#
+# Why: every other RKC test upgrades a database in place.  A snapshot restore brings the same 6.2
+# storage (6.2 revision keys) onto the new build through another path: the restore writes the
+# database record itself.  The server skips the key cleanup -- and stops looking under 6.2 keys --
+# when EITHER the storage OR the database record says the revisions are hashed
+# (RevisionsKeyCleaner.cs:655 `HashedRevisionPk`, DocumentDatabase.cs:525).  If the restored
+# record says so, the 6.2 keys are never moved.
+#
+# What fails:
+#   - the key cleanup never starts for the restored db (no log line), or
+#   - revisions not found by change vector, or changed, or
+#   - the tombstone cleaner deletes revision tombstones before the key cleanup is done, or
+#   - pruning on the next write does not bring a doc back to its keep.
+#
+# RUN (lab already on 6.2; run.sh in this folder builds the lab and runs this)
+#   ansible-playbook scenarios/company-1/RKC12/rkc12.yml -K \
+#       -e custom_build=$PWD/builds/raven-prNNN.deb --skip-tags download
+##################################################################################################
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Snapshot restore -- pre -- validate inputs and show plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - custom_build is defined
+          - custom_build is match('^https?://') or custom_build is file
+          - "'download' in ansible_skip_tags"
+          - target_mode | default('docker') == 'docker'
+          - rs_shapes | map(attribute='revs') | map('int') | max < rs_default_keep | int
+          - rs_shapes | selectattr('collection', '==', 'Excess') | map(attribute='revs') | map('int') | min > rs_excess_keep | int
+          - rs_early_cleaner in ['required', 'optional']
+          - rs_db != rs_src_db
+        fail_msg: >-
+          Required: -e custom_build=<path or URL to the v_new .deb> AND --skip-tags download.
+          Docker mode only.  rs_default_keep must exceed every shape's revs; Excess shapes need
+          more revs than rs_excess_keep.  rs_early_cleaner must be required|optional.
+          rs_db and rs_src_db must differ.
+
+    - name: Compute ids and expected revision counts
+      ansible.builtin.set_fact:
+        base_url: "https://{{ rs_node }}.{{ ravendb_domain }}:443"
+        repo_root: "{{ playbook_dir }}/../../.."
+        rs_backup_dir: "{{ rs_backup_root }}-{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
+        rs_expected: >-
+          {%- set out = {} -%}
+          {%- for s in rs_shapes -%}
+          {%- for n in range(s.docs | int) -%}
+          {%- set with_att = n < s.att_docs | default(0) | int and s.att_every | default(0) | int > 0 -%}
+          {%- set total = s.revs | int + ((s.revs | int // s.att_every | int) if with_att else 0) -%}
+          {%- set _ = out.update({s.prefix ~ '/' ~ n:
+                ([total, rs_pruned_keep | int] | min) if s.collection == 'Pruned' else total}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        rs_min_revision_tombstones: >-
+          {%- set acc = [] -%}
+          {%- for s in rs_shapes if s.collection == 'Pruned' -%}
+          {%- for n in range(s.docs | int) -%}
+          {%- set with_att = n < s.att_docs | default(0) | int and s.att_every | default(0) | int > 0 -%}
+          {%- set total = s.revs | int + ((s.revs | int // s.att_every | int) if with_att else 0) -%}
+          {%- set _ = acc.append([total - rs_pruned_keep | int, 0] | max) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ acc | sum }}
+        rs_limited: >-
+          {%- set keeps = {'Pruned': rs_pruned_keep | int, 'Excess': rs_excess_keep | int} -%}
+          {%- set out = {} -%}
+          {%- for s in rs_shapes if s.collection in keeps -%}
+          {%- for n in range(s.docs | int) -%}
+          {%- set _ = out.update({s.prefix ~ '/' ~ n: {'collection': s.collection, 'keep': keeps[s.collection]}}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Keep the id lists and the next-write tombstone floor
+      ansible.builtin.set_fact:
+        rs_all_ids: "{{ rs_expected.keys() | list }}"
+        rs_excess_ids: "{{ rs_limited | dict2items | selectattr('value.collection', '==', 'Excess') | map(attribute='key') | list }}"
+        rs_min_tombstones_after_write: >-
+          {%- set acc = [] -%}
+          {%- for k, v in rs_limited.items() -%}
+          {%- set _ = acc.append([rs_expected[k] + 1 - v.keep, 0] | max) -%}
+          {%- endfor -%}
+          {{ acc | sum }}
+
+    - name: Show plan
+      ansible.builtin.debug:
+        msg: >-
+          Plan -- restore a 6.2 snapshot on the build under test:  node={{ rs_node }}
+          6.2 db={{ rs_src_db }} -> snapshot {{ rs_backup_dir }} -> restored as {{ rs_db }}
+          docs={{ rs_all_ids | length }}  revisions={{ rs_expected.values() | sum }}
+          min revision tombstones={{ rs_min_revision_tombstones }}  v_new={{ custom_build }}
+
+
+- name: Snapshot restore -- step 1 -- seed on 6.2 and record the baseline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read server version
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_before
+
+    - name: Assert the node is on 6.2
+      ansible.builtin.assert:
+        that: v_before.json.FullVersion is match('^6\.2\.')
+        fail_msg: "Expected a 6.2 node, got {{ v_before.json.FullVersion }} -- install with -e rdb_version=6.2.x"
+
+    # Raw create (not the database module) so the record carries the tombstone setting.  The
+    # snapshot captures the record, so the restored db gets it too.
+    - name: Create {{ rs_src_db }} with the tombstone cleaner's timer off
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/databases?replicationFactor=1"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          DatabaseName: "{{ rs_src_db }}"
+          Settings:
+            Tombstones.CleanupIntervalInMin: "{{ rs_tombstone_cleanup_interval_min | string }}"
+        status_code: [201]
+
+    - name: Wait for {{ rs_src_db }} to come online
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_src_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _online
+      retries: 30
+      delay: 2
+      until: _online is succeeded
+
+    - name: Configure revisions (Default keep {{ rs_default_keep }}, Pruned keep {{ rs_pruned_keep }})
+      ravendb_revisions:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_src_db }}"
+        default_keep: "{{ rs_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: "{{ {'Pruned': {'keep': rs_pruned_keep | int, 'max_age_secs': 0}} }}"
+
+    - name: Seed shapes
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ repo_root }}/scripts/revisions_loader.py"
+          - --target={{ rs_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ rs_src_db }}
+          - --collection={{ item.collection }}
+          - --id-prefix={{ item.prefix }}
+          - --docs={{ item.docs }}
+          - --revs={{ item.revs }}
+          - --att-docs={{ item.att_docs | default(0) }}
+          - --att-every={{ item.att_every | default(0) }}
+          - --att-size={{ item.att_size | default(4096) }}
+          - --threads={{ rs_loader_threads }}
+          - --batch={{ rs_loader_batch }}
+      loop: "{{ rs_shapes }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _seed
+      changed_when: true
+
+    - name: Loader summary
+      ansible.builtin.debug:
+        msg: "{{ _seed.results | map(attribute='stdout_lines') | map('last') | list }}"
+
+    # Lowering `keep` prunes nothing until each doc's next write, so the Excess docs go into the
+    # snapshot holding more revisions than their config allows.
+    - name: Lower Excess to keep {{ rs_excess_keep }} (Pruned stays at {{ rs_pruned_keep }})
+      ravendb_revisions:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_src_db }}"
+        default_keep: "{{ rs_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: >-
+          {{ {'Pruned': {'keep': rs_pruned_keep | int, 'max_age_secs': 0},
+              'Excess': {'keep': rs_excess_keep | int, 'max_age_secs': 0}} }}
+
+    # Change vectors: every listed revision is read again by its change vector alone -- through the
+    # key the cleanup moves.  Listing by id (the fingerprint) can't see a key problem.
+    - name: Fingerprint every doc's revisions, read every attachment and every revision by change vector back (6.2)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_src_db }}"
+        ids: "{{ rs_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+      register: _fp
+
+    - name: Keep the 6.2 fingerprints
+      ansible.builtin.set_fact:
+        fp_before: "{{ _fp.fingerprints }}"
+        attachments_checked_before: "{{ _fp.attachments_checked }}"
+        rs_total_revisions: "{{ _fp.total_revisions }}"
+
+    - name: Assert exact revision count per doc on 6.2 (Excess still above its lowered keep)
+      ansible.builtin.assert:
+        that: _wrong | length == 0
+        fail_msg: "{{ _wrong | length }} doc(s) with an unexpected revision count (first 20, got != expected): {{ _wrong[:20] }}"
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for k, v in rs_expected.items() if fp_before[k].count != v -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_before[k].count ~ ' != ' ~ v) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    # Proves the check itself: on 6.2 every revision must be found by its change vector.
+    - name: Assert every revision is found by change vector on 6.2
+      ansible.builtin.assert:
+        that:
+          - _fp.change_vectors_checked | int == rs_total_revisions | int
+          - _fp.change_vector_failures_count | int == 0
+        fail_msg: >-
+          on 6.2 already, {{ _fp.change_vector_failures_count }} of {{ _fp.change_vectors_checked }} revisions
+          ({{ rs_total_revisions }} listed) not found by change vector (first 50): {{ _fp.change_vector_failures }}
+
+    - name: Tombstones by kind on 6.2
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ rs_node }}", tk_db: "{{ rs_src_db }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        kinds_before: "{{ tombstone_kinds }}"
+
+    - name: Read /stats (6.2)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_src_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_before
+
+    - name: Assert doc count and that the revision tombstones are there
+      ansible.builtin.assert:
+        that:
+          - stats_before.json.CountOfDocuments | int == rs_all_ids | length
+          - kinds_before.revisions | int >= rs_min_revision_tombstones | int
+          - kinds_before.total | int == stats_before.json.CountOfTombstones | int
+        fail_msg: >-
+          docs {{ stats_before.json.CountOfDocuments }} (expected {{ rs_all_ids | length }}),
+          revision tombstones {{ kinds_before.revisions }} (expected >= {{ rs_min_revision_tombstones }});
+          by kind {{ kinds_before }}, /stats total {{ stats_before.json.CountOfTombstones }}
+
+    - name: Baseline summary
+      ansible.builtin.debug:
+        msg:
+          - "version          {{ v_before.json.FullVersion }}"
+          - "docs             {{ stats_before.json.CountOfDocuments }}"
+          - "revision docs    {{ stats_before.json.CountOfRevisionDocuments }}"
+          - "tombstones       {{ stats_before.json.CountOfTombstones }}: {{ kinds_before.revisions }} revision, {{ kinds_before.attachments }} attachment, {{ kinds_before.documents }} document"
+          - "attachments      {{ stats_before.json.CountOfAttachments }} refs, {{ stats_before.json.CountOfUniqueAttachments }} unique, {{ attachments_checked_before }} read back"
+          - "by change vector all {{ _fp.change_vectors_checked }} revisions found"
+
+
+- name: Snapshot restore -- step 2 -- take a snapshot on 6.2, then delete the 6.2 database
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Take a snapshot backup of {{ rs_src_db }} into {{ rs_backup_dir }}
+      ravendb_backup:
+        kind: backup
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_src_db }}"
+        backup_type: Snapshot
+        backup_path: "{{ rs_backup_dir }}"
+        timeout: "{{ rs_restore_timeout_secs | int }}"
+      register: _backup
+
+    - name: List the snapshot
+      ravendb_backup:
+        kind: restore_points
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        backup_path: "{{ rs_backup_dir }}"
+      register: _points
+
+    - name: Assert exactly one snapshot
+      ansible.builtin.assert:
+        that:
+          - _points.restore_points | length == 1
+          - _points.restore_points[0].is_snapshot
+        fail_msg: "expected 1 snapshot in {{ rs_backup_dir }}, found {{ _points.restore_points }}"
+
+    - name: Keep where it is
+      ansible.builtin.set_fact:
+        rs_snapshot_location: "{{ _points.restore_points[0].location }}"
+
+    # Only the restored db may exist on the new build: the cleanup waits count "is done" lines on
+    # the whole node, and an in-place-upgraded copy would log one of its own.
+    - name: Delete {{ rs_src_db }} (hard delete; the snapshot stays)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/databases"
+        method: DELETE
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          DatabaseNames: ["{{ rs_src_db }}"]
+          HardDelete: true
+        status_code: [200, 204]
+
+    - name: Wait until {{ rs_src_db }} is gone
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _dbs
+      retries: 30
+      delay: 2
+      until: rs_src_db not in (_dbs.json.Databases | map(attribute='Name') | list)
+
+    - name: Snapshot summary
+      ansible.builtin.debug:
+        msg:
+          - "{{ _backup.msg }}"
+          - "restore from     {{ rs_snapshot_location }}"
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars:
+    # Play-level `hosts:` there is templated from `target` before vars files load; keep the
+    # default in sync with rs_node in vars.yml.
+    target: "{{ rs_node | default('1a') }}"
+
+
+- name: Snapshot restore -- step 3 -- restore the 6.2 snapshot on the build under test
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read server version (after upgrade)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_after
+
+    - name: Assert the version changed
+      ansible.builtin.assert:
+        that: v_after.json.FullVersion != v_before.json.FullVersion
+        fail_msg: "still on {{ v_after.json.FullVersion }} -- the upgrade did not install custom_build"
+
+    - name: Assert no key cleanup ran before the restore (the 6.2 db was deleted)
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ rs_node }}" }
+
+    - name: Check the count
+      ansible.builtin.assert:
+        that: cleanup_line_count | int == 0
+        fail_msg: "{{ cleanup_line_count }} key cleanup line(s) before the restore -- another db with 6.2 data is on {{ rs_node }}"
+
+    # The restored db loads -- and its cleanup starts -- as soon as the restore ends; a slow disk keeps
+    # the cleanup running long enough for the tombstone cleaner below to run during it.
+    - name: Slow the disk ({{ rs_io_iops }} IOPS, {{ rs_io_mbps }} MB/s) so the cleanup is still running when the tombstone cleaner runs
+      ansible.builtin.include_tasks: ../rkc-common/io_cap.yml
+      vars: { io_node: "{{ rs_node }}", io_iops: "{{ rs_io_iops }}", io_mbps: "{{ rs_io_mbps }}" }
+      when: (rs_io_iops | int) > 0 or (rs_io_mbps | int) > 0
+
+    - name: Restore the snapshot as {{ rs_db }}
+      ravendb_backup:
+        kind: restore
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        backup_path: "{{ rs_snapshot_location }}"
+        new_db_name: "{{ rs_db }}"
+        timeout: "{{ rs_restore_timeout_secs | int }}"
+      register: _restored
+
+    - name: Wait for {{ rs_db }} to come online
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _online
+      retries: 60
+      delay: 2
+      until: _online is succeeded
+
+    - name: Remove the backup task the snapshot carries (it would pin every tombstone)
+      ansible.builtin.include_tasks: ../rkc-common/dataset_restored.yml
+      vars:
+        dataset_node: "{{ rs_node }}"
+        dataset_db: "{{ rs_db }}"
+
+    # As early as possible: the key cleanup is most likely still running now.
+    - name: Run the tombstone cleaner right after the restore
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _early_cleaner
+
+    # Read AFTER the cleaner: if there is no "is done" line even now, the key cleanup was surely
+    # not done when the cleaner ran, so every revision tombstone had to survive it.
+    - name: Was the key cleanup done when the tombstone cleaner ran?
+      ansible.builtin.shell: >-
+        docker exec {{ rs_node }} sh -c
+        "grep -rhF -- '{{ cleanup_done_pattern }}' {{ log_dir }} 2>/dev/null | grep -cF '|{{ rs_db }}|'" || true
+      register: _done_lines
+      changed_when: false
+
+    - name: Tombstones by kind after that run
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ rs_node }}", tk_db: "{{ rs_db }}" }
+
+    - name: Keep what the early run saw
+      ansible.builtin.set_fact:
+        early: >-
+          {{ {'strict': (_done_lines.stdout | trim | int) == 0,
+              'deleted': _early_cleaner.json.Value | int,
+              'kinds_after': tombstone_kinds} }}
+
+    - name: Read the restored database record
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/databases?name={{ rs_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _record
+
+    - name: Keep its supported features
+      ansible.builtin.set_fact:
+        restored_features: "{{ _record.json.SupportedFeatures | default([], true) }}"
+
+    - name: Wait up to {{ rs_cleanup_start_secs }}s for the key cleanup's first log line for {{ rs_db }}
+      ansible.builtin.shell: |
+        end=$(( $(date +%s) + {{ rs_cleanup_start_secs | int }} ))
+        while [ $(date +%s) -lt $end ]; do
+          n=$(docker exec {{ rs_node }} sh -c "grep -rhiF -- '{{ cleanup_any_pattern }}' {{ log_dir }} 2>/dev/null | grep -cF '|{{ rs_db }}|'") || n=0
+          if [ "${n:-0}" -gt 0 ]; then echo STARTED; exit 0; fi
+          sleep 2
+        done
+        echo NOT_STARTED
+      args:
+        executable: /bin/bash
+      register: _started
+      changed_when: false
+
+    - name: Fingerprint every doc's revisions, read every attachment and every revision by change vector back (right after the restore)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_db }}"
+        ids: "{{ rs_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+      register: _fp_restored
+      failed_when: false   # asserted below, after the evidence is shown
+
+    - name: Keep what the restore showed
+      ansible.builtin.set_fact:
+        restored_fp_diff: >-
+          {%- set out = [] -%}
+          {%- set got = _fp_restored.fingerprints | default({}) -%}
+          {%- for k, v in fp_before.items() if got.get(k) != v -%}
+          {%- set _ = out.append(k ~ ': ' ~ v.count ~ ' -> ' ~ (got[k].count if k in got else 'missing')) -%}
+          {%- endfor -%}
+          {{ out }}
+        # attachments_checked is only returned on success (the module fails on a bad attachment)
+        restored_fp_ok: "{{ _fp_restored.attachments_checked is defined }}"
+        restored_cv_checked: "{{ _fp_restored.change_vectors_checked | default(0) }}"
+        restored_cv_failed: "{{ _fp_restored.change_vector_failures_count | default(0) }}"
+        restored_cv_missing: "{{ _fp_restored.change_vector_failures | default([]) }}"
+
+    - name: What the restore showed
+      ansible.builtin.debug:
+        msg:
+          - "{{ _restored.msg }}"
+          - "record SupportedFeatures: {{ restored_features }}  (HashedRevisionPk {{ 'PRESENT' if 'HashedRevisionPk' in restored_features else 'absent' }})"
+          - "key cleanup log line for {{ rs_db }}: {{ _started.stdout | trim }}"
+          - "tombstone cleaner right after the restore: deleted {{ early.deleted }}; key cleanup {{ 'NOT done' if early.strict else 'already done' }} at that moment; revision tombstones {{ kinds_before.revisions }} -> {{ early.kinds_after.revisions }}"
+          - "fingerprints: {{ restored_fp_diff | length }} doc(s) differ from 6.2 {{ '' if restored_fp_ok | bool else ('-- ' ~ _fp_restored.msg) }}"
+          - "by change vector: {{ restored_cv_failed }} of {{ restored_cv_checked }} revisions not found ({{ rs_total_revisions }} on 6.2)"
+
+    - name: Assert the key cleanup started for the restored db
+      ansible.builtin.assert:
+        that: _started.stdout | trim == 'STARTED'
+        fail_msg: >-
+          No key cleanup log line for {{ rs_db }} within {{ rs_cleanup_start_secs }}s of the restore: the
+          6.2 revision keys of the restored snapshot are not being moved.  Record SupportedFeatures:
+          {{ restored_features }} (HashedRevisionPk {{ 'PRESENT -- the server takes the storage as already
+          hashed and never starts the cleanup (RevisionsKeyCleaner.cs:655, DocumentDatabase.cs:525)'
+          if 'HashedRevisionPk' in restored_features else 'absent' }}).
+          Also: {{ restored_fp_diff | length }} doc(s) differ from 6.2, {{ restored_cv_failed }} of
+          {{ restored_cv_checked }} revisions not found by change vector (first 5: {{ restored_cv_missing[:5] }}).
+
+    - name: Assert every doc's revisions are as on 6.2 right after the restore
+      ansible.builtin.assert:
+        that:
+          - restored_fp_ok | bool
+          - restored_fp_diff | length == 0
+        fail_msg: >-
+          {{ _fp_restored.msg | default('') }} -- {{ restored_fp_diff | length }} doc(s) differ (first 20,
+          revisions 6.2 -> restored): {{ restored_fp_diff[:20] }}
+
+    - name: Assert every revision is found by change vector right after the restore
+      ansible.builtin.assert:
+        that:
+          - restored_cv_checked | int == rs_total_revisions | int
+          - restored_cv_failed | int == 0
+        fail_msg: >-
+          {{ restored_cv_failed }} of {{ restored_cv_checked }} revisions ({{ rs_total_revisions }} on 6.2) not found
+          by change vector (first 50): {{ restored_cv_missing }}
+
+    - name: Assert the tombstone cleaner kept every revision tombstone while the key cleanup ran
+      ansible.builtin.assert:
+        that: early.kinds_after.revisions | int == kinds_before.revisions | int
+        fail_msg: >-
+          revision tombstones {{ kinds_before.revisions }} on 6.2 -> {{ early.kinds_after.revisions }} after the
+          tombstone cleaner ran right after the restore (it deleted {{ early.deleted }}), before the key cleanup
+          was done.  They must be kept until it is.  By kind now: {{ early.kinds_after }}
+      when: early.strict
+
+    - name: Assert the tombstone cleaner ran before the key cleanup was done
+      ansible.builtin.assert:
+        that: early.strict
+        fail_msg: >-
+          The key cleanup was already done when the tombstone cleaner ran, so its protection of revision
+          tombstones was not tested.  Slow the disk more (lower rs_io_iops / rs_io_mbps), enlarge the
+          pruned shape, or run with -e rs_early_cleaner=optional.
+      when: rs_early_cleaner == 'required'
+
+    - name: Wait for the key cleanup to finish
+      ansible.builtin.include_tasks: ../rkc-common/run_key_cleanup.yml
+      vars:
+        kc_node: "{{ rs_node }}"
+        kc_db: "{{ rs_db }}"
+        kc_cleaner_during: "off"
+
+
+- name: Snapshot restore -- step 4 -- verify data after the key cleanup, then run the tombstone cleaner
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Fingerprint every doc's revisions, read every attachment and every revision by change vector back (after the key cleanup)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_db }}"
+        ids: "{{ rs_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+      register: _fp_after
+
+    - name: Assert every doc's revisions unchanged -- the key cleanup also pruned nothing
+      ansible.builtin.assert:
+        that: _diff | length == 0
+        fail_msg: "{{ _diff | length }} doc(s) changed (first 20, 6.2 -> now): {{ _diff[:20] }}"
+      vars:
+        _diff: >-
+          {%- set out = [] -%}
+          {%- for k, v in fp_before.items() if _fp_after.fingerprints[k] != v -%}
+          {%- set _ = out.append(k ~ ': ' ~ v.count ~ ' -> ' ~ _fp_after.fingerprints[k].count ~
+                ('' if v.count != _fp_after.fingerprints[k].count else ' (same count, content/attachments differ)')) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Assert every attachment was read back again
+      ansible.builtin.assert:
+        that: _fp_after.attachments_checked | int == attachments_checked_before | int
+        fail_msg: "read back {{ _fp_after.attachments_checked }} attachments, expected {{ attachments_checked_before }}"
+
+    - name: Assert every revision is found by change vector after the key cleanup
+      ansible.builtin.assert:
+        that:
+          - _fp_after.change_vectors_checked | int == rs_total_revisions | int
+          - _fp_after.change_vector_failures_count | int == 0
+        fail_msg: >-
+          {{ _fp_after.change_vector_failures_count }} of {{ _fp_after.change_vectors_checked }} revisions not found
+          by change vector (first 50): {{ _fp_after.change_vector_failures }}
+
+    - name: Read /stats (after the key cleanup)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_after
+
+    - name: Assert doc count unchanged
+      ansible.builtin.assert:
+        that: stats_after.json.CountOfDocuments | int == stats_before.json.CountOfDocuments | int
+        fail_msg: "docs {{ stats_before.json.CountOfDocuments }} -> {{ stats_after.json.CountOfDocuments }}"
+
+    - name: Tombstones by kind after the key cleanup
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ rs_node }}", tk_db: "{{ rs_db }}" }
+
+    # The key cleanup deletes no tombstone.  The early cleaner run may have deleted non-revision ones.
+    - name: Assert revision tombstones unchanged; the total down only by what the early run deleted
+      ansible.builtin.assert:
+        that:
+          - tombstone_kinds.revisions | int == kinds_before.revisions | int
+          - stats_after.json.CountOfTombstones | int == (stats_before.json.CountOfTombstones | int) - (early.deleted | int)
+          - tombstone_kinds.total | int == stats_after.json.CountOfTombstones | int
+        fail_msg: >-
+          tombstones by kind {{ kinds_before }} -> {{ tombstone_kinds }}; total {{ stats_before.json.CountOfTombstones }}
+          -> {{ stats_after.json.CountOfTombstones }}; the early cleaner run deleted {{ early.deleted }}
+      when: early.strict
+
+    - name: No orphan revisions
+      ravendb_diagnostic:
+        kind: orphan_revisions
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        db_name: "{{ rs_db }}"
+        nodes: ["{{ rs_node }}"]
+        assert_mode: true
+      register: _orphans
+
+    # The key cleanup is done: the tombstone cleaner may now delete every tombstone.
+    - name: Run the tombstone cleaner by hand
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _cleaner
+
+    - name: Read /stats (after the tombstone cleaner)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_cleaned
+
+    - name: Assert the tombstone cleaner deleted every tombstone
+      ansible.builtin.assert:
+        that: stats_cleaned.json.CountOfTombstones | int == 0
+        fail_msg: >-
+          tombstone cleaner deleted {{ _cleaner.json.Value }} of {{ stats_after.json.CountOfTombstones }},
+          {{ stats_cleaned.json.CountOfTombstones }} left
+
+    - name: Count key-cleanup log lines before the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ rs_node }}" }
+
+    - name: Keep the count from before the restart
+      ansible.builtin.set_fact:
+        lines_before_restart: "{{ cleanup_line_count }}"
+
+    - name: Post-key-cleanup summary
+      ansible.builtin.debug:
+        msg:
+          - "version          {{ v_before.json.FullVersion }} -> {{ v_after.json.FullVersion }} (snapshot restore)"
+          - "docs             {{ stats_before.json.CountOfDocuments }} -> {{ stats_after.json.CountOfDocuments }}"
+          - "revision docs    {{ stats_before.json.CountOfRevisionDocuments }} -> {{ stats_after.json.CountOfRevisionDocuments }}"
+          - "tombstones       {{ stats_before.json.CountOfTombstones }} -> {{ stats_after.json.CountOfTombstones }} (key cleanup) -> {{ stats_cleaned.json.CountOfTombstones }} (tombstone cleaner deleted {{ _cleaner.json.Value }})"
+          - "attachments      {{ _fp_after.attachments_checked }} read back"
+          - "{{ _orphans.msg }}"
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/restart_ravendb.yml
+  vars:
+    target: "{{ rs_node | default('1a') }}"
+
+
+- name: Snapshot restore -- step 5 -- the key cleanup must not run again after restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Load {{ rs_db }} again
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _reload
+      retries: 30
+      delay: 2
+      until: _reload is succeeded
+
+    - name: Watch the log for {{ rerun_quiet_secs }}s
+      ansible.builtin.pause:
+        seconds: "{{ rerun_quiet_secs | int }}"
+
+    - name: Count key-cleanup log lines after the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ rs_node }}" }
+
+    - name: Assert no new key-cleanup lines
+      ansible.builtin.assert:
+        that: cleanup_line_count | int == lines_before_restart | int
+        fail_msg: "key cleanup ran again after restart: {{ lines_before_restart }} -> {{ cleanup_line_count }} cleanup log lines"
+
+    - name: Fingerprint again, every revision by change vector too (after restart)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_db }}"
+        ids: "{{ rs_all_ids }}"
+        verify_change_vectors: true
+      register: _fp_restart
+
+    - name: Assert revisions still unchanged
+      ansible.builtin.assert:
+        that: _fp_restart.fingerprints == fp_before
+        fail_msg: "revision fingerprints changed after restart"
+
+    - name: Assert every revision is still found by change vector
+      ansible.builtin.assert:
+        that:
+          - _fp_restart.change_vectors_checked | int == rs_total_revisions | int
+          - _fp_restart.change_vector_failures_count | int == 0
+        fail_msg: >-
+          {{ _fp_restart.change_vector_failures_count }} of {{ _fp_restart.change_vectors_checked }} revisions not
+          found by change vector after restart (first 50): {{ _fp_restart.change_vector_failures }}
+
+
+# Deleting a revision goes through its key.  One write per Pruned/Excess doc must cut it back to
+# exactly `keep` (on 7.2.7 this write failed with HTTP 500 -- RKC4).
+
+- name: Snapshot restore -- step 6 -- next write prunes back to keep
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Write once more to every Pruned and Excess doc
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/docs?id={{ item.key | urlencode }}"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          v: next-write
+          "@metadata": { "@collection": "{{ item.value.collection }}" }
+        status_code: [201]
+      loop: "{{ rs_limited | dict2items }}"
+      loop_control: { label: "{{ item.key }}" }
+
+    - name: Fingerprint the written docs
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rs_node }}"
+        db_name: "{{ rs_db }}"
+        ids: "{{ rs_limited.keys() | list }}"
+      register: _fp_written
+
+    - name: Assert every written doc is back to exactly keep
+      ansible.builtin.assert:
+        that: _wrong | length == 0
+        fail_msg: "{{ _wrong | length }} doc(s) not at keep after the next write (first 20, got != keep): {{ _wrong[:20] }}"
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for k, v in rs_limited.items() if _fp_written.fingerprints[k].count != v.keep -%}
+          {%- set _ = out.append(k ~ ': ' ~ _fp_written.fingerprints[k].count ~ ' != ' ~ v.keep) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Read /stats (after the next write)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ rs_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_written
+
+    - name: Assert the pruning left its revision tombstones
+      ansible.builtin.assert:
+        that: stats_written.json.CountOfTombstones | int >= rs_min_tombstones_after_write | int
+        fail_msg: "tombstones {{ stats_written.json.CountOfTombstones }} after the next write, expected >= {{ rs_min_tombstones_after_write }}"
+
+    - name: "RESULT: restore of a 6.2 snapshot on the build under test -- PASSED"
+      ansible.builtin.debug:
+        msg:
+          - "PASSED: a 6.2 snapshot restored on {{ v_after.json.FullVersion }} (taken on {{ v_before.json.FullVersion }})"
+          - "Dataset:  {{ rs_all_ids | length }} docs, {{ stats_before.json.CountOfRevisionDocuments }} revisions, {{ stats_before.json.CountOfTombstones }} tombstones, {{ stats_before.json.CountOfUniqueAttachments }} attachments"
+          - "Restored record SupportedFeatures: {{ restored_features }}"
+          - "OK  the key cleanup started for the restored db and finished without an error line"
+          - "OK  every doc's revisions as on 6.2 (count, content, attachment refs) right after the restore, after the key cleanup and after a restart; all {{ attachments_checked_before }} attachments read back"
+          - "OK  all {{ rs_total_revisions }} revisions found by change vector at every check (6.2, right after the restore, after the key cleanup, after a restart)"
+          - "{{ 'OK  all ' ~ kinds_before.revisions ~ ' revision tombstones survived the tombstone cleaner run right after the restore (it deleted ' ~ early.deleted ~ ' others)' if early.strict else 'SKIPPED  the key cleanup was already done when the tombstone cleaner ran (rs_early_cleaner=optional)' }}"
+          - "OK  no orphan revisions; the key cleanup did not run again after a restart"
+          - "OK  pruning works on the next write ({{ rs_limited | length }} docs back to exactly their keep)"
