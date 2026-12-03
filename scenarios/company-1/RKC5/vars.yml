@@ -58,6 +58,12 @@ rkc5_after_secs: 60
 rkc5_sample_interval_secs: 2
 rkc5_size_interval_secs: 15    # data file + journal sizes (scripts/db_size.py)
 
+# Baseline (RKC10 turns it on): on 6.2, after the disk cap and before the upgrade, the same write
+# probes and metrics for this many seconds with no key cleanup running.  0 = off.  The bystander
+# probe writes to rkc5_baseline_db, a temporary db deleted before the upgrade.
+rkc5_baseline_secs: 0
+rkc5_baseline_db: db_baseline
+
 # Budgets.  The server loads each db at startup; a 6.2 db's load includes the storage schema
 # upgrade (offline meanwhile).  rkc5_load_timeout_secs = how long to wait for them to answer.
 rkc5_load_timeout_secs: 1800

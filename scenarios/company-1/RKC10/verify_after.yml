@@ -21,7 +21,7 @@
 # RUN (repo root, same lab, same vars as the RKC10 run):
 #   ansible-playbook scenarios/company-1/RKC10/verify_after.yml -e @scenarios/company-1/RKC10/vars.yml -e @scenarios/company-1/rkc-common/lab.yml
 # Optional: -e rkc10_att_read_back=N  (attachments the 6.2 run read back per db: "(N read back)" in
-#   its Baseline summary; 7 at rkc5_scale 0.1)
+#   its Baseline summary; 6 at rkc5_scale 0.05, 7 at 0.1)
 # Writes: <rkc5_out_dir>/verify-after.json
 ##################################################################################################
 
@@ -133,10 +133,10 @@
       ansible.builtin.assert:
         that:
           - _wrong | length == 0
-          - item.attachments_checked | int == rkc10_att_read_back | default(7) | int
+          - item.attachments_checked | int == rkc10_att_read_back | default(6) | int
         fail_msg: >-
           {{ item.item }}: {{ _wrong | length }} sampled doc(s) with a wrong revision count (first 20): {{ _wrong[:20] }};
-          attachments read back {{ item.attachments_checked }} (on 6.2: {{ rkc10_att_read_back | default(7) }})
+          attachments read back {{ item.attachments_checked }} (on 6.2: {{ rkc10_att_read_back | default(6) }})
         quiet: true
       vars:
         _wrong: >-

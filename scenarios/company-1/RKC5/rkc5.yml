@@ -301,6 +301,193 @@
       when: rkc5_io_iops | int > 0 or rkc5_io_mbps | int > 0
 
 
+# Optional (RKC10): a baseline on 6.2 -- the same disk cap, the same write probes and metrics, but
+# NO key cleanup -- so the cleanup window's write latency and disk use have something to compare with.
+# The bystander probe writes to a temporary db (deleted before the upgrade: the cleanup waits count
+# "is done" lines on the whole node); the second probe writes to rkc5_probe_cleaning_db itself (ids
+# probe/0..99 in collection Probe, the same docs the later probe rewrites).  rkc5_baseline_secs 0 = off.
+- name: Concurrent cleanup -- baseline -- user writes on 6.2, same disk, no key cleanup ({{ rkc5_baseline_secs }}s)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  vars:
+    _b: "{{ rkc5_out_dir }}/baseline"
+    _b_max: "{{ (rkc5_baseline_secs | int) + 600 }}"
+  tasks:
+    - name: Baseline
+      when: rkc5_baseline_secs | int > 0
+      block:
+        - name: Create {{ rkc5_baseline_db }} (temporary, for the bystander probe)
+          ansible.builtin.uri:
+            url: "{{ base_url }}/admin/databases?replicationFactor=1"
+            method: PUT
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            body_format: json
+            body: { DatabaseName: "{{ rkc5_baseline_db }}" }
+            status_code: [201]
+
+        - name: Wait for {{ rkc5_baseline_db }} to come online
+          ansible.builtin.uri:
+            url: "{{ base_url }}/databases/{{ rkc5_baseline_db }}/stats"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: _b_online
+          retries: 30
+          delay: 2
+          until: _b_online is succeeded
+
+        - name: Start the metrics sampler (baseline)
+          ansible.builtin.command:
+            argv: [python3, "{{ repo_root }}/scripts/container_metrics.py", sample, --container, "{{ rkc5_node }}",
+                   --interval, "{{ rkc5_sample_interval_secs | string }}", --out, "{{ _b }}-metrics.csv",
+                   --stop-file, "{{ _b }}-metrics.stop", --max-secs, "{{ _b_max | string }}"]
+          async: "{{ _b_max | int + 60 }}"
+          poll: 0
+          register: _b_sampler
+          changed_when: false
+
+        - name: Start the write probe on {{ rkc5_baseline_db }} (as the bystander)
+          ansible.builtin.include_tasks: ../rkc-common/probe_start.yml
+          vars:
+            probe_node: "{{ rkc5_node }}"
+            probe_db: "{{ rkc5_baseline_db }}"
+            probe_csv: "{{ _b }}-probe.csv"
+            probe_interval_secs: "{{ rkc5_probe_interval_secs }}"
+            probe_max_secs: "{{ _b_max }}"
+
+        - name: Keep its job
+          ansible.builtin.set_fact:
+            _b_job_bystander: "{{ _probe_job }}"
+
+        - name: Start the write probe on {{ rkc5_probe_cleaning_db }} (on 6.2 -- no cleanup yet)
+          ansible.builtin.include_tasks: ../rkc-common/probe_start.yml
+          vars:
+            probe_node: "{{ rkc5_node }}"
+            probe_db: "{{ rkc5_probe_cleaning_db }}"
+            probe_csv: "{{ _b }}-probe-cleaning.csv"
+            probe_interval_secs: "{{ rkc5_probe_interval_secs }}"
+            probe_max_secs: "{{ _b_max }}"
+          when: rkc5_probe_cleaning_db | length > 0
+
+        - name: Keep its job
+          ansible.builtin.set_fact:
+            _b_job_cleaning: "{{ _probe_job }}"
+          when: rkc5_probe_cleaning_db | length > 0
+
+        - name: Baseline window starts
+          ansible.builtin.set_fact:
+            t_base: "{{ lookup('pipe', 'date +%s.%N') }}"
+
+        - name: Baseline window -- {{ rkc5_baseline_secs }}s of user writes, no cleanup
+          ansible.builtin.pause:
+            seconds: "{{ rkc5_baseline_secs | int }}"
+
+        - name: Baseline window ends
+          ansible.builtin.set_fact:
+            t_base_end: "{{ lookup('pipe', 'date +%s.%N') }}"
+
+        - name: Stop the probe on {{ rkc5_probe_cleaning_db }}, summarize
+          when: rkc5_probe_cleaning_db | length > 0
+          block:
+            - name: Its job
+              ansible.builtin.set_fact:
+                _probe_job: "{{ _b_job_cleaning }}"
+
+            - name: Stop it, summarize
+              ansible.builtin.include_tasks: ../rkc-common/probe_stop.yml
+              vars:
+                probe_csv: "{{ _b }}-probe-cleaning.csv"
+                probe_windows_spec: ["baseline:{{ t_base }}:{{ t_base_end }}"]
+
+            - name: Keep its summary
+              ansible.builtin.set_fact:
+                baseline_cleaning_db_writes: "{{ probe_windows.baseline }}"
+
+        - name: The bystander probe's job
+          ansible.builtin.set_fact:
+            _probe_job: "{{ _b_job_bystander }}"
+
+        - name: Stop the bystander probe, summarize
+          ansible.builtin.include_tasks: ../rkc-common/probe_stop.yml
+          vars:
+            probe_csv: "{{ _b }}-probe.csv"
+            probe_windows_spec: ["baseline:{{ t_base }}:{{ t_base_end }}"]
+
+        - name: Keep its summary
+          ansible.builtin.set_fact:
+            baseline_bystander_writes: "{{ probe_windows.baseline }}"
+
+        - name: Stop the metrics sampler (baseline)
+          ansible.builtin.file:
+            path: "{{ _b }}-metrics.stop"
+            state: touch
+            mode: "0644"
+
+        - name: Wait for it to exit
+          ansible.builtin.async_status:
+            jid: "{{ _b_sampler.ansible_job_id }}"
+          register: _b_bg
+          until: _b_bg.finished
+          retries: 30
+          delay: 2
+
+        - name: Summarize the baseline metrics
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ repo_root }}/scripts/container_metrics.py"
+              - summarize
+              - --csv
+              - "{{ _b }}-metrics.csv"
+              - --window
+              - "baseline:{{ (t_base | float) + (rkc5_sample_interval_secs | float) }}:{{ t_base_end }}"
+          register: _b_sum
+          changed_when: false
+
+        - name: Keep it
+          ansible.builtin.set_fact:
+            baseline_container: "{{ (_b_sum.stdout | from_json).baseline }}"
+
+        - name: Delete {{ rkc5_baseline_db }} (hard delete)
+          ansible.builtin.uri:
+            url: "{{ base_url }}/admin/databases"
+            method: DELETE
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            body_format: json
+            body:
+              DatabaseNames: ["{{ rkc5_baseline_db }}"]
+              HardDelete: true
+            status_code: [200, 204]
+
+        - name: Wait until {{ rkc5_baseline_db }} is gone
+          ansible.builtin.uri:
+            url: "{{ base_url }}/databases"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: _b_dbs
+          retries: 30
+          delay: 2
+          until: rkc5_baseline_db not in (_b_dbs.json.Databases | map(attribute='Name') | list)
+
+        # Shown here as well, so a run that later times out still has it in its log.
+        - name: Baseline (6.2, same disk cap, no key cleanup)
+          ansible.builtin.debug:
+            msg:
+              - "{{ 'baseline: CPU avg ' ~ m.cpu_pct_avg | default('?') ~ '%, read ' ~ m.read_mb_s_avg | default('?') ~ ' MB/s, write '
+                    ~ m.write_mb_s_avg | default('?') ~ ' MB/s' }}"
+              - "{{ 'baseline: writes to ' ~ rkc5_baseline_db ~ ' (as the bystander) ' ~ w.writes ~ ', ' ~ w.errors ~ ' errors, p50 '
+                    ~ w.p50_ms ~ ' / p99 ' ~ w.p99_ms ~ ' / max ' ~ w.max_ms ~ ' ms' }}"
+              - "{{ ('baseline: writes to ' ~ rkc5_probe_cleaning_db ~ ' (no cleanup yet) ' ~ c.writes ~ ', ' ~ c.errors ~ ' errors, p50 '
+                    ~ c.p50_ms ~ ' / p99 ' ~ c.p99_ms ~ ' / max ' ~ c.max_ms ~ ' ms') if c else '' }}"
+          vars:
+            m: "{{ baseline_container }}"
+            w: "{{ baseline_bystander_writes }}"
+            c: "{{ baseline_cleaning_db_writes | default({}) }}"
+
+
 - ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
   vars:
     # Play-level `hosts:` there is templated from `target` before vars files load; keep the
@@ -603,6 +790,9 @@
           container: "{{ _sum.stdout | from_json }}"
           bystander_db: "{{ rkc5_bystander_db }}"
           bystander_writes: "{{ probe_windows }}"
+          baseline: >-
+            {{ {'secs': rkc5_baseline_secs | int, 'container': baseline_container, 'bystander_writes': baseline_bystander_writes,
+                'cleaning_db_writes': baseline_cleaning_db_writes | default(none)} if baseline_container is defined else none }}
           cleaning_db_writes: "{{ {'db': rkc5_probe_cleaning_db, 'windows': cleaning_db_windows} if rkc5_probe_cleaning_db | length > 0 else none }}"
           container_memory: "{{ container_memory | default('') }}"
           disk_cap: "{{ io_cap | default(none) }}"
@@ -613,6 +803,7 @@
             - "cleaning_db_writes: the same, to {{ rkc5_probe_cleaning_db or '(off)' }} -- a db whose own key cleanup is running (collection Probe, no revisions)."
             - "The server loads every db at startup, so the cleanups were already running in the idle window; cleanup = from the end of the idle window until the last 'is done'; all_done_secs = first progress line -> last 'is done'."
             - "sizes: bytes; voron = Raven.voron (nominal / allocated), journal = Journals folder, total = db folder allocated."
+            - "baseline: on 6.2 before the upgrade, same disk cap, the same probes (the bystander's to a temporary db), no key cleanup."
 
     - name: Save the report
       ansible.builtin.copy:
@@ -660,6 +851,18 @@
           {%- set _ = out.append(win ~ ': writes to ' ~ rkc5_probe_cleaning_db ~ ' (being cleaned) ' ~ p.writes ~ ', ' ~ p.errors
                 ~ ' errors, p50 ' ~ p.p50_ms ~ ' / p99 ' ~ p.p99_ms ~ ' / max ' ~ p.max_ms ~ ' ms') -%}
           {%- endfor -%}
+          {%- endif -%}
+          {%- if rkc5_report.baseline -%}
+          {%- set b = rkc5_report.baseline -%}
+          {%- set _ = out.append('baseline (6.2, same disk, no cleanup, ' ~ b.secs ~ ' s): CPU avg ' ~ b.container.cpu_pct_avg | default('?')
+                ~ '%, read ' ~ b.container.read_mb_s_avg | default('?') ~ ' MB/s, write ' ~ b.container.write_mb_s_avg | default('?')
+                ~ ' MB/s | bystander ' ~ b.bystander_writes.writes ~ ' writes, ' ~ b.bystander_writes.errors ~ ' errors, p50 '
+                ~ b.bystander_writes.p50_ms ~ ' / p99 ' ~ b.bystander_writes.p99_ms ~ ' / max ' ~ b.bystander_writes.max_ms ~ ' ms') -%}
+          {%- if b.cleaning_db_writes -%}
+          {%- set c = b.cleaning_db_writes -%}
+          {%- set _ = out.append('baseline: writes to ' ~ rkc5_probe_cleaning_db ~ ' (no cleanup yet) ' ~ c.writes ~ ', ' ~ c.errors
+                ~ ' errors, p50 ' ~ c.p50_ms ~ ' / p99 ' ~ c.p99_ms ~ ' / max ' ~ c.max_ms ~ ' ms') -%}
+          {%- endif -%}
           {%- endif -%}
           {%- set _ = out.append('report: ' ~ rkc5_out_dir ~ '/rkc5-report-' ~ v_after.json.FullVersion ~ '.json') -%}
           {{ out }}

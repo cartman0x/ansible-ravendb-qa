@@ -6,20 +6,27 @@
 # every revision once, so with the data mostly on disk each step waits for a disk read.
 # Every other test runs with the data in memory (kaiju: 187 GB RAM).
 #
-# Size: RKC5's shapes at scale 0.1 = per db 6.1M docs + 23.9M revisions, ~8 GB on disk; x 3 dbs
-# = ~24 GB, in a container capped at RKC10_MEMORY (run.sh, default 8g -- RavenDB itself uses ~2-3 GB
-# of it, leaving ~5 GB of cache for ~24 GB of data).
+# Size: RKC5's shapes at scale 0.05 = per db 3M docs + 12M revisions, ~4 GB on disk; x 3 dbs
+# = ~12 GB, in a container capped at RKC10_MEMORY (run.sh, default 8g -- RavenDB itself uses ~2-3 GB
+# of it, leaving ~5 GB of cache for ~12 GB of data).
+# 4g was tried on 2026-11-26: 6.2 was OOM-killed while seeding (the loader then re-sent batches the
+# server had already committed -> extra revisions), so the run never reached the upgrade.
+# Until 2026-11-25: scale 0.1 (~24 GB) on a 1500-IOPS cap -- over 12 h of cleanup.  Half the data,
+# on a real gp3 baseline, keeps the point of the test (3 dbs, data > memory).
 rkc5_label: RKC10
-rkc5_scale: 0.1
+rkc5_scale: 0.05
 
-# A cloud disk (like AWS gp3 at its baseline): 1500 IOPS and 100 MB/s, applied right before the
+# A cloud disk (AWS gp3 at its baseline): 3000 IOPS and 125 MB/s, applied right before the
 # upgrade, so the cleanups and user writes run on it (the 6.2 seed runs at full speed).  The kernel
 # limits reads and writes separately -- each may use the full amount; a cloud disk shares it.
-rkc5_io_iops: 1500
-rkc5_io_mbps: 100
+rkc5_io_iops: 3000
+rkc5_io_mbps: 125
 
 # Also time user writes to a db WHILE its own cleanup runs (not only to the bystander).
 rkc5_probe_cleaning_db: db_kc1
+# A 15-minute baseline on 6.2 with the disk already capped and no key cleanup: the same two write
+# probes and metrics, to compare the cleanup window with (rkc5_baseline_secs in ../RKC5/vars.yml).
+rkc5_baseline_secs: 900
 
 # Unknown durations with the data on disk: generous budgets (the test reports how long it took).
 rkc5_load_timeout_secs: 7200
