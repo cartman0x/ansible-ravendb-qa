@@ -61,7 +61,7 @@ cmd_sync() {
     && die "a test is running on $RKC_HOST -- sync would replace its files.  Wait for it ('$ME status')."
   say "upload the working tree to $RKC_HOST:$RDIR (incl. builds/; all.yml from git HEAD)"
   ssh_i "mkdir -p $W && rm -rf $RDIR && mkdir -p $RDIR"
-  tar -C "$REPO" --exclude=.git --exclude='__pycache__' --exclude='.pytest_cache' --exclude=rkc-results \
+  tar -C "$REPO" --exclude=.git --exclude=.venv --exclude='__pycache__' --exclude='.pytest_cache' --exclude=rkc-results \
       --exclude=./inventory/group_vars/all.yml -czf - . | ssh_i "tar -C $RDIR -xzf -"
   git -C "$REPO" show HEAD:inventory/group_vars/all.yml | ssh_i "cat > $RDIR/inventory/group_vars/all.yml"
   # The lab certs: this machine's cert_dir goes to $W/rkc-qa-certs (mode 700) and the uploaded tree

@@ -169,7 +169,8 @@ export RAVENDB_VERSION TEMP_DIR OUTPUT_DIR
 ./build-deb.sh
 
 # copy out
-DEB=$(find "$OUTPUT_DIR/${DISTRO_VERSION}" -maxdepth 1 -name "ravendb_*_amd64.deb" 2>/dev/null | head -1 || true)
+# THIS build's version: older builds' .debs stay in the same folder
+DEB=$(find "$OUTPUT_DIR/${DISTRO_VERSION}" -maxdepth 1 -name "ravendb_${RAVENDB_VERSION}-*_amd64.deb" 2>/dev/null | head -1 || true)
 if [ -z "$DEB" ]; then
   red "ERROR: Stage 2 produced no .deb under $OUTPUT_DIR/${DISTRO_VERSION}/"
   find "$OUTPUT_DIR" 2>/dev/null | sed 's/^/  /'
