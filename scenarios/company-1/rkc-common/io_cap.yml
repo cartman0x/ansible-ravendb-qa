@@ -22,14 +22,11 @@
     id=$(docker inspect -f '{{ '{{' }}.Id{{ '}}' }}' {{ io_node }})
     cg=/sys/fs/cgroup/system.slice/docker-$id.scope; [ -d "$cg" ] || cg=/sys/fs/cgroup/docker/$id
     [ -f "$cg/io.max" ] || { echo "no io.max in $cg (cgroup v2 io controller missing)" >&2; exit 1; }
-    lim=""
-    {% if io_iops | int > 0 %}lim="$lim riops={{ io_iops | int }} wiops={{ io_iops | int }}"{% endif %}
-
-    {% if io_mbps | int > 0 %}lim="$lim rbps={{ (io_mbps | int) * 1000000 }} wbps={{ (io_mbps | int) * 1000000 }}"{% endif %}
-
-    echo "$mm$lim" > "$cg/io.max"
+    iops="{{ io_iops | int if io_iops | int > 0 else 'max' }}"                  # 0 -> max = no limit
+    bps="{{ (io_mbps | int) * 1000000 if io_mbps | int > 0 else 'max' }}"       # (also lifts an earlier cap)
+    echo "$mm riops=$iops wiops=$iops rbps=$bps wbps=$bps" > "$cg/io.max"
     echo "/dev/$disk"
-    grep "^$mm " "$cg/io.max"
+    grep "^$mm " "$cg/io.max" || echo "$mm no limit"     # all max -> the kernel drops the line
   args:
     executable: /bin/bash
   register: _io_cap

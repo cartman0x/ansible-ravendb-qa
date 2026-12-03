@@ -77,3 +77,29 @@
         path: /etc/hosts
         marker: "# {mark} ANSIBLE MANAGED CHAOS LAB ({{ docker_network_name | default('default') }})"
         state: absent
+
+    # A block left by an OLDER network name (the lab's network was renamed hubsinknet -> ravendb-qa)
+    # still maps the same names to a dead address: every connection to the lab then waits ~3 s for
+    # that address to time out before trying the right one.  Drop every lab block, whatever its
+    # network name, that maps a *.<ravendb_domain> name; other labs' blocks are left alone.
+    - name: Remove stale lab blocks (older network names) that map *.{{ ravendb_domain }} names
+      ansible.builtin.shell: |
+        python3 - "{{ docker_network_name | default('default') }}" "{{ ravendb_domain }}" /etc/hosts <<'EOF'
+        import re, sys
+        keep, domain, path = sys.argv[1:4]
+        text = open(path).read()
+        block = re.compile(r"^# BEGIN ANSIBLE MANAGED CHAOS LAB \((?P<n>[^)]*)\)\n(?P<body>.*?)"
+                           r"^# END ANSIBLE MANAGED CHAOS LAB \((?P=n)\)\n", re.M | re.S)
+        removed = []
+        def drop(m):
+            if m["n"] != keep and re.search(r"\s\S+\." + re.escape(domain) + r"\b", m["body"]):
+                removed.append(m["n"])
+                return ""
+            return m[0]
+        new = block.sub(drop, text)
+        if new != text:
+            open(path, "w").write(new)
+        print("removed: " + (", ".join(removed) or "none"))
+        EOF
+      register: _stale_blocks
+      changed_when: "'removed: none' not in _stale_blocks.stdout"

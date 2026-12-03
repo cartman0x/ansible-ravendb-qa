@@ -34,3 +34,4 @@ __pycache__/
 *.pyo
 .pytest_cache/
 rkc-results/
+.venv/
