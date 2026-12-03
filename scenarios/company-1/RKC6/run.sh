@@ -21,6 +21,9 @@ V62="${POS[0]:-}"; V_NEW="${POS[1]:-}"
 [[ "$V62" =~ ^6\.2\.[0-9]+$ ]] || { echo "ERROR: v62_version must look like 6.2.N (got '$V62')"; exit 2; }
 
 cd "$(dirname "$0")/../../.."
+. scenarios/company-1/rkc-common/crash_check.sh   # on exit: did RavenDB crash? (OOM, restart, serious exception)
+# RKC6 kills RavenDB on purpose (SIGKILL, systemd restarts it): one restart per "how: kill" case.
+export RKC_ALLOW_RESTARTS="${RKC_ALLOW_RESTARTS:-$(grep -c "how: kill" scenarios/company-1/RKC6/vars.yml)}"
 [[ "$V_NEW" = /* ]] || V_NEW="$PWD/$V_NEW"
 [ -f "$V_NEW" ] || { echo "ERROR: $V_NEW not found"; exit 3; }
 NEW_ARGS=( -e @scenarios/company-1/rkc-common/lab.yml -e custom_build="$V_NEW" --skip-tags download )

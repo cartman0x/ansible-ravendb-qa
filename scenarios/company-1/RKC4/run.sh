@@ -18,6 +18,7 @@ V62="${POS[0]:-}"; V_NEW="${POS[1]:-}"
 [[ "$V62" =~ ^6\.2\.[0-9]+$ ]] || { echo "ERROR: v62_version must look like 6.2.N (got '$V62')"; exit 2; }
 
 cd "$(dirname "$0")/../../.."
+. scenarios/company-1/rkc-common/crash_check.sh   # on exit: did RavenDB crash? (OOM, restart, serious exception)
 if [[ "$V_NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   NEW_ARGS=( -e @scenarios/company-1/rkc-common/lab.yml -e v_new_version="$V_NEW" -e rdb_version="$V_NEW" )   # released build: downloaded
 else
