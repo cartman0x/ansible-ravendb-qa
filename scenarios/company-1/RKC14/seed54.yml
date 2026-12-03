@@ -1,0 +1,161 @@
+##################################################################################################
+# scenarios/company-1/RKC14/seed54.yml -- RKC14 part 1, on 5.4: create the database, write the
+# 5.4 data, record it.  run.sh then upgrades the node to 6.2 and runs rkc14.yml.
+# Hands the 5.4 fingerprints to rkc14.yml in pc_handoff_file (this machine).
+##################################################################################################
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Created on 5.4 -- part 1 -- write the data on 5.4
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Set the node URL and the ids
+      ansible.builtin.set_fact:
+        base_url: "https://{{ pc_node }}.{{ ravendb_domain }}:443"
+        repo_root: "{{ playbook_dir }}/../../.."
+        pc_ids_54: >-
+          {%- set out = [] -%}
+          {%- for s in pc_shapes_54 -%}{%- for n in range(s.docs | int) -%}
+          {%- set _ = out.append(s.prefix ~ '/' ~ n) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+        pc_binned_ids: >-
+          {%- set out = [] -%}
+          {%- for s in pc_shapes_54 if s.prefix == pc_binned_prefix -%}{%- for n in range(s.docs | int) -%}
+          {%- set _ = out.append(s.prefix ~ '/' ~ n) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+
+    - name: Read server version
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v54
+
+    - name: Assert the node is on 5.4
+      ansible.builtin.assert:
+        that: v54.json.FullVersion is match('^5\.4\.')
+        fail_msg: "Expected a 5.4 node, got {{ v54.json.FullVersion }} -- install with -e rdb_version=5.4.x"
+
+    - name: Create {{ pc_db }} with the tombstone cleaner's timer off
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/databases?replicationFactor=1"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          DatabaseName: "{{ pc_db }}"
+          Settings:
+            Tombstones.CleanupIntervalInMin: "{{ pc_tombstone_cleanup_interval_min | string }}"
+        status_code: [201]
+
+    - name: Wait for {{ pc_db }} to come online
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _online
+      retries: 30
+      delay: 2
+      until: _online is succeeded
+
+    - name: Configure revisions (Default keep {{ pc_default_keep }}, Pruned keep {{ pc_pruned_keep }})
+      ravendb_revisions:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        default_keep: "{{ pc_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: "{{ {'Pruned': {'keep': pc_pruned_keep | int, 'max_age_secs': 0}} }}"
+
+    - name: Write the 5.4 shapes
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ repo_root }}/scripts/revisions_loader.py"
+          - --target={{ pc_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ pc_db }}
+          - --collection={{ item.collection }}
+          - --id-prefix={{ item.prefix }}
+          - --docs={{ item.docs }}
+          - --revs={{ item.revs }}
+          - --att-docs={{ item.att_docs | default(0) }}
+          - --att-every={{ item.att_every | default(0) }}
+          - --att-size={{ item.att_size | default(4096) }}
+          - --threads={{ pc_loader_threads }}
+          - --batch={{ pc_loader_batch }}
+      loop: "{{ pc_shapes_54 }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _seed
+      changed_when: true
+
+    - name: Loader summary
+      ansible.builtin.debug:
+        msg: "{{ _seed.results | map(attribute='stdout_lines') | map('last') | list }}"
+
+    # Deleting keeps the revisions (no purge-on-delete) and adds one "deleted" revision: the
+    # documents are gone, their revisions stay in the revisions bin.
+    - name: Delete the {{ pc_binned_ids | length }} binned documents
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/docs?id={{ item | urlencode }}"
+        method: DELETE
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        status_code: [204]
+      loop: "{{ pc_binned_ids }}"
+
+    - name: Fingerprint every doc's revisions and read every attachment back (5.4)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ pc_ids_54 }}"
+        verify_attachment_content: true
+      register: _fp54
+
+    - name: Assert every document has revisions on 5.4 (the binned ones too)
+      ansible.builtin.assert:
+        that: _empty | length == 0
+        fail_msg: "{{ _empty | length }} doc(s) with no revisions on 5.4: {{ _empty[:20] }}"
+      vars:
+        _empty: "{{ _fp54.fingerprints | dict2items | selectattr('value.count', '==', 0) | map(attribute='key') | list }}"
+
+    - name: Tombstones by kind on 5.4
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    - name: Assert 5.4 wrote revision tombstones
+      ansible.builtin.assert:
+        that: tombstone_kinds.revisions | int > 0
+        fail_msg: "no revision tombstones on 5.4 -- the Pruned shape did not prune: {{ tombstone_kinds }}"
+
+    - name: Hand the 5.4 results to rkc14.yml
+      ansible.builtin.copy:
+        dest: "{{ pc_handoff_file }}"
+        mode: "0600"
+        content: >-
+          {{ {'version': v54.json.FullVersion, 'ids': pc_ids_54, 'fingerprints': _fp54.fingerprints,
+              'attachments_checked': _fp54.attachments_checked, 'kinds': tombstone_kinds} | to_nice_json }}
+
+    - name: 5.4 summary
+      ansible.builtin.debug:
+        msg:
+          - "version          {{ v54.json.FullVersion }}"
+          - "documents        {{ pc_ids_54 | length }} ({{ pc_binned_ids | length }} of them deleted -- revisions only)"
+          - "revisions        {{ _fp54.total_revisions }}, {{ _fp54.attachments_checked }} attachments read back"
+          - "tombstones       {{ tombstone_kinds.revisions }} revision, {{ tombstone_kinds.attachments }} attachment, {{ tombstone_kinds.documents }} document (5.4 format)"
+          - "handed over in   {{ pc_handoff_file }}"

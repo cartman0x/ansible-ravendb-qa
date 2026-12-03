@@ -1,0 +1,27 @@
+# scenarios/company-1/RKC11/rev_tombstones.yml -- task file.
+# Counts the revisions tombstones in each node.
+
+- name: Revision tombstones on {{ rt_nodes }} ({{ rk_db }})
+  ansible.builtin.uri:
+    url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/debug/storage/environment/report?name={{ rk_db }}&type=Documents&details=false"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    timeout: 600
+  loop: "{{ rt_nodes }}"
+  register: _rt
+  retries: 10
+  delay: 15
+  until: _rt is succeeded
+
+- name: Keep the counts
+  ansible.builtin.set_fact:
+    rev_tombstones: >-
+      {%- set out = {} -%}
+      {%- for r in _rt.results -%}
+      {%- set n = namespace(c=0) -%}
+      {%- for t in r.json.Report.Tables | default([]) if t.Name == 'Revisions.Tombstones' -%}
+      {%- set n.c = n.c + t.NumberOfEntries | int -%}
+      {%- endfor -%}
+      {%- set _ = out.update({r.item: n.c}) -%}
+      {%- endfor -%}
+      {{ out }}

@@ -1,0 +1,48 @@
+# scenarios/company-1/RKC11/vars.yml -- inputs for rkc11.yml
+# Every key can be overridden with -e.
+
+# Don't change these vars:
+rk_nodes: ["1a", "1b", "1c"]
+rk_slow_node: "1c"
+rk_db: db_slow_node
+
+# Revisions: high value the test'll never reach (keep all revisions).
+# "Pruned" collection keeps 3 -- its pruning on 6.2 leaves the revision tombstones this test 
+# is about (2000 docs x 47 pruned = ~94K).
+rk_default_keep: 1000000
+rk_pruned_keep: 3
+# Tombstone cleaner: high value the test'll never reach (keep all tombstones).
+rk_tombstone_cleanup_interval_min: 100000
+
+rk_shapes:
+  - { name: att,    prefix: rkc11/att,    collection: Att,    docs: 100,    revs: 100, att_docs: 50, att_every: 20, att_size: 2048 }
+  - { name: plain,  prefix: rkc11/plain,  collection: Plain,  docs: 100000, revs: 20,  pad_bytes: 120 }
+  - { name: pruned, prefix: rkc11/pruned, collection: Pruned, docs: 2000,   revs: 50,  att_docs: 100, att_every: 25, att_size: 1024 }
+  # check 2: its limit is lowered and enforced on 1a while 1c cleans
+  - { name: enforced, prefix: rkc11/enforced, collection: Enforced, docs: 5000, revs: 20 }
+  # check 3: written on 1a and on the cut-off 1c -> conflicts, resolved when 1c reconnects
+  - { name: conflict, prefix: rkc11/conflict, collection: Conflict, docs: 50,   revs: 5 }
+rk_loader_threads: 8  #parallel writes
+rk_loader_batch: 1000 #batch size for each write operation
+
+# The slow node's disk, capped from right after seeding until its cleanup is done.
+rk_slow_iops: 50
+rk_slow_mbps: 5
+
+# Check 2: the Enforced collection's new limit (it is seeded with rk_shapes' revs, under the default keep).
+rk_enforced_keep: 5
+rk_enforce_timeout_secs: 1800
+
+# While 1c is cut off and still cleaning: this many tombstone-cleaner runs on 1a and 1b, this far apart.
+rk_cleaner_rounds: 3
+rk_cleaner_round_interval_secs: 30
+# Written once to every Pruned doc on 1a while 1c is cut off: each write prunes one revision and
+# leaves a new revision tombstone 1c has not received.
+rk_write_value: written-while-1c-cut-off
+
+rk_sample_plain: 300
+
+rk_fast_timeout_secs: 7200
+cleanup_timeout_secs: 14400   # 1c key cleanup
+rk_parity_timeout_secs: 1800
+rk_report_json: /tmp/rkc11-report.json

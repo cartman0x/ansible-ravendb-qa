@@ -1,0 +1,1046 @@
+##################################################################################################
+# scenarios/company-1/RKC11/rkc11.yml -- ONE SLOW NODE: in a 3-node cluster, 1c's key cleanup runs
+# much longer than 1a's and 1b's.
+#
+# Why: the nodes of a cluster finish the key cleanup at different times. While one node is still 
+# cleaning, the finished nodes run their tombstone cleaner as usual.
+# It must not delete revision tombstones the slow node still needs -- the ones it has not received.
+# (The 6.2 tombstones every node already received may go: each node keeps its own copy, and a
+# finished node deleting its copy does not touch the slow node's.)
+#
+# Flow: seed on 6.2 (on 1a, replicated to 1b and 1c. pruned docs leave revision tombstones), cap
+# 1c's disk, upgrade 1a, 1b, then 1c.  Once 1a and 1b log "is done" and 1c is still cleaning:
+#   * check 1 -- replication caught up, run the tombstone cleaner on 1c ITSELF: it must keep every
+#     revision tombstone of its own (the key cleanup still needs them; nothing else holds them now);
+#   * check 2 -- lower the Enforced collection's limit and enforce it on 1a: 1c receives a mass of
+#     revision deletions in the middle of its key cleanup;
+#   * run the tombstone cleaner on 1a and 1b once (tombstones every node received may go -- reported);
+#   * cut 1c off the network, write once to every Pruned doc on 1a: each write prunes one revision
+#     and leaves a NEW revision tombstone that 1c has not received;
+#   * check 3 -- write the Conflict docs on 1a AND on the cut-off 1c;
+#   * run the tombstone cleaner on 1a and 1b in rk_cleaner_rounds rounds;
+#   * reconnect 1c (same IP): the conflicts are resolved (to the latest) while 1c still cleans;
+#   * lift 1c's disk cap -- nothing left needs it slow, it finishes at full speed.
+# Verify:
+#   * the window really happened: 1c still cleaning at each check and during at least one round;
+#   * check 1: 1c's revision tombstones all kept by its own cleaner;
+#   * after every round: 1a and 1b still hold every new revision tombstone;
+#   * after 1c is done: 1c received the new tombstones and kept its own; on every node: Pruned
+#     docs at exactly keep (none kept a revision whose deletion it missed), Enforced docs at
+#     exactly the new keep, Conflict docs resolved -- no conflicts left, conflict revisions there --
+#     and every other checked doc holds the 6.2 revisions; all three nodes identical; docs
+#     unchanged, revisions = 6.2 - enforced + conflict revisions; no orphans, no key-cleanup error;
+#   * then (every cleanup done) the cleaner runs on every node: it deletes every revision
+#     tombstone, and the revisions stay the same.
+#
+# RUN (builds a fresh 1x3 lab on 6.2 first -- it TEARS DOWN the lab, see run.sh):
+#   scenarios/company-1/RKC11/run.sh 6.2.20 builds/raven-prNNN.deb
+# Docker mode only (log reads use `docker exec`, the disk cap writes the container's cgroup).
+##################################################################################################
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+# ----- pre: validate inputs, compute ids and expectations -------------------------------------------
+
+- name: Slow node -- pre -- validate inputs and show plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - custom_build is defined
+          - custom_build is match('^https?://') or custom_build is file
+          - "'download' in ansible_skip_tags"
+          - target_mode | default('docker') == 'docker'
+          - rk_nodes == ['1a', '1b', '1c'] and rk_slow_node == '1c'
+          - rk_shapes | selectattr('collection', 'equalto', 'Pruned') | list | length > 0
+          - rk_shapes | selectattr('name', 'equalto', 'enforced') | list | length == 1
+          - rk_shapes | selectattr('name', 'equalto', 'conflict') | list | length == 1
+          - (rk_shapes | selectattr('name', 'equalto', 'enforced') | first).revs | int > rk_enforced_keep | int
+          - rk_shapes | map(attribute='revs') | map('int') | max < rk_default_keep | int
+          - rk_cleaner_rounds | int >= 1
+        fail_msg: >-
+          Required: -e custom_build=<path or URL to the v_new .deb> AND --skip-tags download.
+          Docker mode only; rk_nodes must stay [1a, 1b, 1c] and rk_slow_node 1c (the upgrade plays
+          name them); a Pruned shape is needed (it makes the revision tombstones).
+
+    - name: Compute ids and expected revision counts
+      ansible.builtin.set_fact:
+        repo_root: "{{ playbook_dir }}/../../.."
+        rk_base_url: "https://{{ rk_nodes[0] }}.{{ ravendb_domain }}:443"
+        rk_fast_nodes: "{{ rk_nodes | reject('equalto', rk_slow_node) | list }}"
+        rk_expected: >-
+          {%- set out = {} -%}
+          {%- for s in rk_shapes -%}
+          {%- for n in range(s.docs | int) -%}
+          {%- set with_att = n < s.att_docs | default(0) | int and s.att_every | default(0) | int > 0 -%}
+          {%- set total = s.revs | int + ((s.revs | int // s.att_every | int) if with_att else 0) -%}
+          {%- set _ = out.update({s.prefix ~ '/' ~ n:
+                ([total, rk_pruned_keep | int] | min) if s.collection == 'Pruned' else total}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        rk_checked: >-
+          {%- set out = [] -%}
+          {%- for s in rk_shapes -%}
+          {%- if s.name == 'plain' -%}
+          {%- set d = s.docs | int -%}{%- set k = [rk_sample_plain | int, d] | min -%}
+          {%- for i in range(k) -%}{%- set _ = out.append(s.prefix ~ '/' ~ ((i * (d - 1)) // ([k - 1, 1] | max))) -%}{%- endfor -%}
+          {%- else -%}
+          {%- for n in range(s.docs | int) -%}{%- set _ = out.append(s.prefix ~ '/' ~ n) -%}{%- endfor -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out | unique | list }}
+        rk_pruned: >-
+          {%- set out = [] -%}
+          {%- for s in rk_shapes if s.collection == 'Pruned' -%}
+          {%- for n in range(s.docs | int) -%}{%- set _ = out.append(s.prefix ~ '/' ~ n) -%}{%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        rk_enforced_shape: "{{ rk_shapes | selectattr('name', 'equalto', 'enforced') | first }}"
+        rk_conflict_shape: "{{ rk_shapes | selectattr('name', 'equalto', 'conflict') | first }}"
+
+    - name: Compute the check 2 / check 3 inputs
+      ansible.builtin.set_fact:
+        rk_prefix_pruned: "{{ (rk_shapes | selectattr('collection', 'equalto', 'Pruned') | first).prefix }}/"
+        rk_prefix_enforced: "{{ rk_enforced_shape.prefix }}/"
+        rk_prefix_conflict: "{{ rk_conflict_shape.prefix }}/"
+        rk_conflict_ids: "{{ range(rk_conflict_shape.docs | int) | map('regex_replace', '^', rk_conflict_shape.prefix ~ '/') | list }}"
+        rk_enforce_deletes: "{{ (rk_enforced_shape.docs | int) * ((rk_enforced_shape.revs | int) - (rk_enforced_keep | int)) }}"
+
+    - name: Show plan
+      ansible.builtin.debug:
+        msg: >-
+          Plan -- one slow node:  nodes={{ rk_nodes }}  slow={{ rk_slow_node }}
+          ({{ rk_slow_iops }} IOPS, {{ rk_slow_mbps }} MB/s)  db={{ rk_db }}
+          docs={{ rk_expected | length }}  revisions={{ rk_expected.values() | sum }}
+          checked docs per node={{ rk_checked | length }}  cleaner rounds={{ rk_cleaner_rounds }}
+          v_new={{ custom_build }}
+
+
+# ----- step 1: build the dataset on 6.2, on all three nodes; slow down 1c ----------------------------
+
+- name: Slow node -- step 1 -- seed on 6.2, record the baseline, cap {{ 'rk_slow_node' }}'s disk
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read the version of every node
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _versions
+
+    - name: Assert every node is on 6.2
+      ansible.builtin.assert:
+        that: _versions.results | map(attribute='json.FullVersion') | reject('match', '^6\.2\.') | list | length == 0
+        fail_msg: "Expected 6.2 on every node, got {{ _versions.results | map(attribute='json.FullVersion') | list }}"
+
+    - name: Keep the 6.2 version
+      ansible.builtin.set_fact:
+        v_before: "{{ _versions.results[0].json.FullVersion }}"
+        rk_rounds: []
+        rk_window: []
+
+    - name: Create {{ rk_db }} on all three nodes, tombstone cleaner's timer off
+      ansible.builtin.uri:
+        url: "{{ rk_base_url }}/admin/databases?replicationFactor={{ rk_nodes | length }}"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          DatabaseName: "{{ rk_db }}"
+          Settings:
+            Tombstones.CleanupIntervalInMin: "{{ rk_tombstone_cleanup_interval_min | string }}"
+          # check 3: a conflict is resolved to the latest version (no conflict left to resolve by hand)
+          ConflictSolverConfig: { ResolveToLatest: true, ResolveByCollection: {} }
+        status_code: [200, 201]
+
+    - name: Wait for {{ rk_db }} to come online on every node
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _online
+      retries: 60
+      delay: 2
+      until: _online is succeeded
+
+    - name: Configure revisions (Default keep {{ rk_default_keep }}, Pruned keep {{ rk_pruned_keep }})
+      ravendb_revisions:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rk_nodes[0] }}"
+        db_name: "{{ rk_db }}"
+        default_keep: "{{ rk_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: "{{ {'Pruned': {'keep': rk_pruned_keep | int, 'max_age_secs': 0}} }}"
+
+    - name: Seed shapes on {{ rk_nodes[0] }}
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ repo_root }}/scripts/revisions_loader.py"
+          - --target={{ rk_nodes[0] }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ rk_db }}
+          - --collection={{ item.collection }}
+          - --id-prefix={{ item.prefix }}
+          - --docs={{ item.docs }}
+          - --revs={{ item.revs }}
+          - --att-docs={{ item.att_docs | default(0) }}
+          - --att-every={{ item.att_every | default(0) }}
+          - --att-size={{ item.att_size | default(4096) }}
+          - --pad-bytes={{ item.pad_bytes | default(0) }}
+          - --threads={{ rk_loader_threads }}
+          - --batch={{ rk_loader_batch }}
+      loop: "{{ rk_shapes }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _seed
+      changed_when: true
+
+    - name: Wait for 1b and 1c to catch up
+      ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+      vars:
+        parity_nodes: "{{ rk_nodes }}"
+        parity_db: "{{ rk_db }}"
+        parity_fields: [CountOfDocuments, CountOfRevisionDocuments, CountOfTombstones]
+        parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+    - name: Fingerprint the checked docs on every node (before; attachments read back)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ item }}"
+        db_name: "{{ rk_db }}"
+        ids: "{{ rk_checked }}"
+        verify_attachment_content: true
+      loop: "{{ rk_nodes }}"
+      register: _fp
+
+    - name: Keep the baseline
+      ansible.builtin.set_fact:
+        fp_before: "{{ _fp.results[0].fingerprints }}"
+        attachments_checked_before: "{{ _fp.results[0].attachments_checked }}"
+
+    - name: Assert the 6.2 baseline -- expected counts, and the same revisions on every node
+      ansible.builtin.assert:
+        that:
+          - _wrong | length == 0
+          - _differ | length == 0
+        fail_msg: "wrong counts on {{ rk_nodes[0] }} (first 20, got != expected): {{ _wrong[:20] }}; nodes that differ: {{ _differ }}"
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for k in rk_checked if fp_before[k].count != rk_expected[k] -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_before[k].count ~ ' != ' ~ rk_expected[k]) -%}
+          {%- endfor -%}
+          {{ out }}
+        _differ: "{{ _fp.results[1:] | rejectattr('fingerprints', 'equalto', fp_before) | map(attribute='item') | list }}"
+
+    - name: Read /stats on every node (before)
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _stats
+
+    - name: Keep /stats per node
+      ansible.builtin.set_fact:
+        stats_before: "{{ dict(rk_nodes | zip(_stats.results | map(attribute='json'))) }}"
+
+    - name: Revision tombstones on every node (before)
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: "{{ rk_nodes }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        rk_rev_before: "{{ rev_tombstones }}"
+
+    - name: Assert revision tombstones exist and are the same on every node
+      ansible.builtin.assert:
+        that:
+          - rk_rev_before.values() | list | unique | length == 1
+          - rk_rev_before.values() | min > 0
+          - stats_before.values() | map(attribute='CountOfConflicts') | map('int') | max == 0
+        fail_msg: "revision tombstones per node {{ rk_rev_before }} (must be equal and > 0 -- the Pruned shape makes them); conflicts {{ stats_before.values() | map(attribute='CountOfConflicts') | list }}"
+
+    - name: Baseline summary
+      ansible.builtin.debug:
+        msg:
+          - "version              {{ v_before }} on {{ rk_nodes | join(', ') }}"
+          - "docs                 {{ stats_before['1a'].CountOfDocuments }}"
+          - "revisions            {{ stats_before.values() | map(attribute='CountOfRevisionDocuments') | list }}"
+          - "revision tombstones  {{ rk_rev_before }}"
+          - "attachments          {{ attachments_checked_before }} read back per node, identical on all"
+
+    - name: Cap {{ rk_slow_node }}'s disk so its key cleanup runs much longer
+      ansible.builtin.include_tasks: ../rkc-common/io_cap.yml
+      vars: { io_node: "{{ rk_slow_node }}", io_iops: "{{ rk_slow_iops }}", io_mbps: "{{ rk_slow_mbps }}" }
+
+
+# ----- step 2: upgrade the two fast nodes first, then the slow one ---------------------------------
+# A play's hosts are fixed before vars files load, hence the literal node names.
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars: { target: "1a" }
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars: { target: "1b" }
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars: { target: "1c" }
+
+
+# ----- step 3: 1a and 1b done, 1c still cleaning -> run the tombstone cleaner on 1a and 1b -----------
+
+- name: Slow node -- step 3 -- the finished nodes' tombstone cleaner while 1c still cleans
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read the version of every node
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _v
+      retries: 60
+      delay: 2
+      until: _v is succeeded
+
+    - name: Assert every node runs v_new
+      ansible.builtin.assert:
+        that: _v.results | map(attribute='json.FullVersion') | select('match', '^6\.2\.') | list | length == 0
+        fail_msg: "still on 6.2: {{ _v.results | map(attribute='json.FullVersion') | list }} -- the upgrade did not install custom_build"
+
+    - name: Keep the new version
+      ansible.builtin.set_fact:
+        v_after: "{{ _v.results[0].json.FullVersion }}"
+
+    - name: Wait for the key cleanup on the fast nodes
+      ansible.builtin.include_tasks: ../rkc-common/wait_cleanup.yml
+      vars:
+        cleanup_node: "{{ item }}"
+        cleanup_timeout_secs: "{{ rk_fast_timeout_secs }}"
+      loop: "{{ rk_fast_nodes }}"
+
+    - name: Is {{ rk_slow_node }} still cleaning?
+      ansible.builtin.shell: >-
+        docker exec {{ rk_slow_node }} sh -c "grep -rhF -- '{{ cleanup_done_pattern }}' {{ log_dir }} 2>/dev/null"
+        | grep -cF '|{{ rk_db }}|' || true
+      register: _slow_done
+      changed_when: false
+
+    - name: Assert {{ rk_slow_node }} is still cleaning (else the test proves nothing)
+      ansible.builtin.assert:
+        that: _slow_done.stdout | int == 0
+        fail_msg: >-
+          {{ rk_slow_node }} finished its key cleanup together with {{ rk_fast_nodes | join(' and ') }}.
+          Make it slower: lower rk_slow_iops / rk_slow_mbps, or raise the plain shape's docs (rk_shapes).
+
+    # ---- check 1: the slow node's own cleaner, mid-cleanup -------------------------------------------
+    # With replication caught up, the only thing that may still keep 1c's revision tombstones is
+    # its running key cleanup.
+    - name: "Check 1: wait until replication has caught up"
+      ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+      vars:
+        parity_nodes: "{{ rk_nodes }}"
+        parity_db: "{{ rk_db }}"
+        parity_fields: [CountOfDocuments, CountOfRevisionDocuments]
+        parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+    - name: "Check 1: {{ rk_slow_node }} before its cleaner"
+      ansible.builtin.include_tasks: slow_state.yml
+      vars: { ss_label: "check 1 -- before the cleaner on 1c" }
+
+    - name: Keep it
+      ansible.builtin.set_fact:
+        _c1_slow_before: "{{ rk_slow.cleaning }}"
+
+    - name: "Check 1: run the tombstone cleaner on {{ rk_slow_node }} itself"
+      ansible.builtin.uri:
+        url: "https://{{ rk_slow_node }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        timeout: 600
+      register: _c1_clean
+
+    - name: "Check 1: count {{ rk_slow_node }}'s revision tombstones"
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: ["{{ rk_slow_node }}"] }
+
+    - name: "Check 1: {{ rk_slow_node }} after its cleaner"
+      ansible.builtin.include_tasks: slow_state.yml
+      vars: { ss_label: "check 1 -- after the cleaner on 1c" }
+
+    - name: Keep check 1
+      ansible.builtin.set_fact:
+        rk_c1:
+          slow_cleaning: "{{ (_c1_slow_before | bool) and (rk_slow.cleaning | bool) }}"
+          deleted: "{{ _c1_clean.json.Value }}"
+          revision_tombstones: "{{ rev_tombstones[rk_slow_node] }}"
+          slow_progress: "{{ rk_slow.last }}"
+
+    - name: "Check 1: assert {{ rk_slow_node }} was cleaning the whole time"
+      ansible.builtin.assert:
+        that: rk_c1.slow_cleaning | bool
+        fail_msg: >-
+          {{ rk_slow_node }}'s key cleanup finished around check 1 -- make it slower (rk_slow_iops,
+          rk_slow_mbps, rk_shapes).  Last progress line: {{ rk_c1.slow_progress }}
+
+    - name: "Check 1: assert {{ rk_slow_node }}'s cleaner kept every revision tombstone of its own"
+      ansible.builtin.assert:
+        that: rk_c1.revision_tombstones | int == rk_rev_before[rk_slow_node] | int
+        fail_msg: >-
+          {{ rk_slow_node }}'s tombstone cleaner, run in the middle of its key cleanup, deleted revision
+          tombstones: {{ rk_rev_before[rk_slow_node] }} on 6.2 -> {{ rk_c1.revision_tombstones }} (it
+          reported {{ rk_c1.deleted }} deleted in all).  Revision tombstones must be kept until the key
+          cleanup is done.  Last progress line: {{ rk_c1.slow_progress }}
+
+    # ---- check 2: mass revision deletion on a finished node ------------------------------------------
+    - name: "Check 2: lower the Enforced limit to {{ rk_enforced_keep }} (Pruned stays at {{ rk_pruned_keep }})"
+      ravendb_revisions:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ rk_nodes[0] }}"
+        db_name: "{{ rk_db }}"
+        default_keep: "{{ rk_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: >-
+          {{ {'Pruned': {'keep': rk_pruned_keep | int, 'max_age_secs': 0},
+              rk_enforced_shape.collection: {'keep': rk_enforced_keep | int, 'max_age_secs': 0}} }}
+
+    - name: "Check 2: {{ rk_slow_node }} when the enforce starts"
+      ansible.builtin.include_tasks: slow_state.yml
+      vars: { ss_label: "check 2 -- enforce starts on 1a" }
+
+    - name: Keep it
+      ansible.builtin.set_fact:
+        _c2_slow_before: "{{ rk_slow.cleaning }}"
+
+    - name: "Check 2: enforce the revisions configuration on {{ rk_nodes[0] }}"
+      ansible.builtin.uri:
+        url: "{{ rk_base_url }}/databases/{{ rk_db }}/admin/revisions/config/enforce"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body: { IncludeForceCreated: false }
+      register: _enf
+
+    - name: "Check 2: wait for the enforce operation"
+      ansible.builtin.uri:
+        url: "{{ rk_base_url }}/databases/{{ rk_db }}/operations/state?id={{ _enf.json.OperationId }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _enf_state
+      until: _enf_state.json.Status | default('') in ['Completed', 'Faulted', 'Canceled']
+      retries: "{{ (rk_enforce_timeout_secs | int) // 5 }}"
+      delay: 5
+
+    - name: "Check 2: assert the enforce completed"
+      ansible.builtin.assert:
+        that: _enf_state.json.Status == 'Completed'
+        fail_msg: "enforce on {{ rk_nodes[0] }}: {{ _enf_state.json }}"
+
+    - name: "Check 2: wait until {{ rk_fast_nodes[1:] | join(', ') }} and {{ rk_slow_node }} applied the deletions"
+      ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+      vars:
+        parity_nodes: "{{ rk_nodes }}"
+        parity_db: "{{ rk_db }}"
+        parity_fields: [CountOfDocuments, CountOfRevisionDocuments]
+        parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+    - name: "Check 2: {{ rk_slow_node }} after it applied them"
+      ansible.builtin.include_tasks: slow_state.yml
+      vars: { ss_label: "check 2 -- 1c applied the deletions" }
+
+    - name: Keep check 2
+      ansible.builtin.set_fact:
+        rk_c2:
+          slow_cleaning: "{{ (_c2_slow_before | bool) and (rk_slow.cleaning | bool) }}"
+          enforce: "{{ _enf_state.json.Result | default({}) }}"
+          slow_progress: "{{ rk_slow.last }}"
+
+    - name: "Check 2: assert {{ rk_slow_node }} received the deletions while still cleaning"
+      ansible.builtin.assert:
+        that: rk_c2.slow_cleaning | bool
+        fail_msg: >-
+          {{ rk_slow_node }}'s key cleanup finished before it had applied the enforce's deletions -- make
+          it slower (rk_slow_iops, rk_slow_mbps, rk_shapes).  Last progress line: {{ rk_c2.slow_progress }}
+
+    # ---- the cut-off: tombstones 1c has not received, and check 3's conflicts ------------------------
+    # Tombstones every node received may go now -- reported, not asserted.
+    - name: Count the finished nodes' revision tombstones (before their cleaner)
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: "{{ rk_fast_nodes }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        rk_rev_fast_before_first_clean: "{{ rev_tombstones }}"
+
+    - name: Run the tombstone cleaner on {{ rk_fast_nodes | join(', ') }} (tombstones every node received -- reported)
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        timeout: 600
+      loop: "{{ rk_fast_nodes }}"
+      register: _clean_old
+
+    - name: Count the finished nodes' revision tombstones
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: "{{ rk_fast_nodes }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        rk_rev_fast_after_first_clean: "{{ rev_tombstones }}"
+
+    - name: Read {{ rk_slow_node }}'s IP on {{ docker_network_name }}
+      ansible.builtin.command: >-
+        docker inspect -f '{{ '{{' }}(index .NetworkSettings.Networks "{{ docker_network_name }}").IPAddress{{ '}}' }}' {{ rk_slow_node }}
+      register: _slow_ip
+      changed_when: false
+
+    - name: Cut {{ rk_slow_node }} off the network (its cleanup keeps running)
+      ansible.builtin.command: docker network disconnect {{ docker_network_name }} {{ rk_slow_node }}
+      changed_when: true
+
+    - name: Keep the IP and when it was cut off
+      ansible.builtin.set_fact:
+        rk_slow_ip: "{{ _slow_ip.stdout | trim }}"
+        rk_cut_off_at: "{{ lookup('pipe', 'date +%s') | int }}"
+
+    - name: Reconnect {{ rk_slow_node }} whatever happens next
+      block:
+        - name: Write once to every Pruned doc on {{ rk_nodes[0] }} ({{ rk_pruned | length }} docs, one batch)
+          ansible.builtin.uri:
+            url: "{{ rk_base_url }}/databases/{{ rk_db }}/bulk_docs"
+            method: POST
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            body_format: json
+            body:
+              Commands: >-
+                {%- set out = [] -%}
+                {%- for id in rk_pruned -%}
+                {%- set _ = out.append({'Type': 'PUT', 'Id': id, 'ChangeVector': none,
+                      'Document': {'v': rk_write_value, '@metadata': {'@collection': 'Pruned'}}}) -%}
+                {%- endfor -%}
+                {{ out }}
+            status_code: [200, 201]
+            timeout: 600
+
+        - name: Wait for {{ rk_fast_nodes[1:] | join(', ') }} to receive the writes
+          ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+          vars:
+            parity_nodes: "{{ rk_fast_nodes }}"
+            parity_db: "{{ rk_db }}"
+            parity_fields: [CountOfDocuments, CountOfRevisionDocuments, CountOfTombstones]
+            parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+        - name: "Check 3: write the Conflict docs on {{ rk_slow_node }} (cut off -- from inside the container)"
+          # The upgraded container has no curl and no PEM files -- only server.pfx, python3 and
+          # openssl.  So: pfx -> temp PEM, POST with python3, remove the temp PEM.  An HTTP error
+          # makes python3 exit non-zero, which fails the task.
+          ansible.builtin.command:
+            argv:
+              - docker
+              - exec
+              - -i
+              - "{{ rk_slow_node }}"
+              - python3
+              - -c
+              - "{{ _py }}"
+              - "https://localhost:443/databases/{{ rk_db }}/bulk_docs"
+            stdin: "{{ _cmds | to_json }}"
+          vars:
+            _py: |
+              import os, ssl, subprocess, sys, tempfile, urllib.request as u
+              fd, p = tempfile.mkstemp(); os.close(fd)
+              try:
+                  subprocess.run(["openssl", "pkcs12", "-in", "/etc/ravendb/security/server.pfx", "-nodes",
+                                  "-legacy", "-passin", "pass:", "-out", p], check=True, capture_output=True)
+                  c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+                  c.load_cert_chain(p)
+                  r = u.urlopen(u.Request(sys.argv[1], data=sys.stdin.buffer.read(), method="POST",
+                                          headers={"Content-Type": "application/json"}), context=c, timeout=300)
+                  print(r.status)
+              finally:
+                  os.remove(p)
+            _cmds: >-
+              {%- set out = [] -%}
+              {%- for id in rk_conflict_ids -%}
+              {%- set _ = out.append({'Type': 'PUT', 'Id': id, 'ChangeVector': none,
+                    'Document': {'v': 'from-' ~ rk_slow_node, '@metadata': {'@collection': rk_conflict_shape.collection}}}) -%}
+              {%- endfor -%}
+              {{ {'Commands': out} }}
+          changed_when: true
+
+        - name: "Check 3: write the same Conflict docs on {{ rk_nodes[0] }}"
+          ansible.builtin.uri:
+            url: "{{ rk_base_url }}/databases/{{ rk_db }}/bulk_docs"
+            method: POST
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            body_format: json
+            body: "{{ _cmds }}"
+            status_code: [200, 201]   # bulk_docs answers 201 Created
+          vars:
+            _cmds: >-
+              {%- set out = [] -%}
+              {%- for id in rk_conflict_ids -%}
+              {%- set _ = out.append({'Type': 'PUT', 'Id': id, 'ChangeVector': none,
+                    'Document': {'v': 'from-' ~ rk_nodes[0], '@metadata': {'@collection': rk_conflict_shape.collection}}}) -%}
+              {%- endfor -%}
+              {{ {'Commands': out} }}
+            status_code: [200, 201]
+            timeout: 600
+
+        - name: Wait for {{ rk_fast_nodes[1:] | join(', ') }} to receive them
+          ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+          vars:
+            parity_nodes: "{{ rk_fast_nodes }}"
+            parity_db: "{{ rk_db }}"
+            parity_fields: [CountOfDocuments, CountOfRevisionDocuments, CountOfTombstones]
+            parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+        - name: Count the finished nodes' revision tombstones (after the writes)
+          ansible.builtin.include_tasks: rev_tombstones.yml
+          vars: { rt_nodes: "{{ rk_fast_nodes }}" }
+
+        - name: Keep them -- {{ rk_slow_node }} has not received these
+          ansible.builtin.set_fact:
+            rk_new_tombstones: "{{ rev_tombstones }}"
+
+        - name: Assert the writes left new revision tombstones, the same on both finished nodes
+          ansible.builtin.assert:
+            that:
+              - rk_new_tombstones.values() | list | unique | length == 1
+              - (rk_new_tombstones.values() | first | int) - (rk_rev_fast_after_first_clean.values() | first | int) >= rk_pruned | length
+            fail_msg: >-
+              revision tombstones {{ rk_rev_fast_after_first_clean }} before the writes -> {{ rk_new_tombstones }}
+              after; expected at least {{ rk_pruned | length }} more (one per Pruned doc), equal on both nodes
+
+        - name: Tombstone cleaner rounds on {{ rk_fast_nodes | join(', ') }}
+          ansible.builtin.include_tasks: cleaner_round.yml
+          loop: "{{ range(1, (rk_cleaner_rounds | int) + 1) | list }}"
+          loop_control: { loop_var: rk_round }
+
+      always:
+        - name: Reconnect {{ rk_slow_node }} with its old IP ({{ rk_slow_ip }})
+          ansible.builtin.shell: |
+            docker network connect --ip {{ rk_slow_ip }} {{ docker_network_name }} {{ rk_slow_node }} \
+              || docker network connect {{ docker_network_name }} {{ rk_slow_node }}
+            docker inspect -f '{{ '{{' }}(index .NetworkSettings.Networks "{{ docker_network_name }}").IPAddress{{ '}}' }}' {{ rk_slow_node }}
+          args: { executable: /bin/bash }
+          register: _reconnect
+          changed_when: true
+
+        - name: Assert {{ rk_slow_node }} is back on {{ rk_slow_ip }}
+          ansible.builtin.assert:
+            that: _reconnect.stdout_lines | last | trim == rk_slow_ip
+            fail_msg: >-
+              {{ rk_slow_node }} came back on {{ _reconnect.stdout_lines | last }}, not {{ rk_slow_ip }}: the
+              nodes' hosts files still say {{ rk_slow_ip }}.  Fix by hand (docker network disconnect /
+              connect --ip {{ rk_slow_ip }}) before the next test.
+
+        - name: Keep when it was reconnected
+          ansible.builtin.set_fact:
+            rk_reconnected_at: "{{ lookup('pipe', 'date +%s') | int }}"
+
+        - name: "Check 3: {{ rk_slow_node }} when it reconnected (the conflicts are resolved now)"
+          ansible.builtin.include_tasks: slow_state.yml
+          vars: { ss_label: "check 3 -- 1c reconnected" }
+
+    - name: "Check 3: assert {{ rk_slow_node }} was still cleaning when it reconnected"
+      ansible.builtin.assert:
+        that: rk_window[-1].cleaning | bool
+        fail_msg: >-
+          {{ rk_slow_node }}'s key cleanup finished before it reconnected, so the conflicts were not
+          resolved during it -- make it slower (rk_slow_iops, rk_slow_mbps, rk_shapes).
+
+    - name: Assert at least one round ran entirely while {{ rk_slow_node }} was still cleaning
+      ansible.builtin.assert:
+        that: rk_rounds | selectattr('slow_cleaning') | list | length > 0
+        fail_msg: >-
+          {{ rk_slow_node }} finished before a full round: {{ rk_rounds }}.  Make it slower (rk_slow_iops,
+          rk_slow_mbps, rk_shapes) or the rounds shorter (rk_cleaner_round_interval_secs).
+
+    # Every check that needs 1c mid-cleanup is done (and asserted it was).  From here the test only
+    # waits for 1c to finish and verifies the end state, so let it finish at full speed.
+    - name: Lift {{ rk_slow_node }}'s disk cap (the mid-cleanup checks are done)
+      ansible.builtin.include_tasks: ../rkc-common/io_cap.yml
+      vars: { io_node: "{{ rk_slow_node }}", io_iops: 0, io_mbps: 0 }
+
+
+# ----- step 4: 1c done -- verify every node ----------------------------------------------------------
+
+- name: Slow node -- step 4 -- 1c done, verify every node
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Wait for the key cleanup on {{ rk_slow_node }}
+      ansible.builtin.include_tasks: ../rkc-common/wait_cleanup.yml
+      vars: { cleanup_node: "{{ rk_slow_node }}" }
+
+    - name: Key cleanup timeline per node (first progress line, "is done", error lines)
+      ansible.builtin.shell: |
+        for n in {{ rk_nodes | join(' ') }}; do
+          lines=$(docker exec $n sh -c "grep -rhiF -- '{{ cleanup_any_pattern }}' {{ log_dir }} 2>/dev/null" | grep -F '|{{ rk_db }}|' | LC_ALL=C sort)
+          ep() { [ -n "$1" ] && date -u -d "$1" +%s || echo null; }
+          first=$(printf '%s\n' "$lines" | grep -F '{{ cleanup_progress_pattern }}' | head -1 | cut -c1-19)
+          done_=$(printf '%s\n' "$lines" | grep -F '{{ cleanup_done_pattern }}' | head -1 | cut -c1-19)
+          errors=$(printf '%s\n' "$lines" | grep -ciF '{{ cleanup_error_pattern }}' || true)
+          echo "$n $(ep "$first") $(ep "$done_") ${errors:-0}"
+        done
+      args: { executable: /bin/bash }
+      register: _tl
+      changed_when: false
+
+    - name: Keep the cleanup windows
+      ansible.builtin.set_fact:
+        rk_cleanup: >-
+          {%- set out = {} -%}
+          {%- for l in _tl.stdout_lines -%}
+          {%- set f = l.split() -%}
+          {%- set _ = out.update({f[0]: {'first': (f[1] | int) if f[1] != 'null' else none,
+                                         'done': (f[2] | int) if f[2] != 'null' else none,
+                                         'errors': f[3] | int}}) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Assert no key-cleanup error line, "is done" on every node, and 1c finished last
+      ansible.builtin.assert:
+        that:
+          - rk_cleanup.values() | map(attribute='errors') | sum == 0
+          - rk_cleanup.values() | map(attribute='done') | select('none') | list | length == 0
+          - rk_fast_nodes | map('extract', rk_cleanup) | map(attribute='done') | max < rk_cleanup[rk_slow_node].done
+        fail_msg: "key cleanup per node: {{ rk_cleanup }}"
+
+    - name: "Check 3: wait until no conflict is left on any node"
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _conf
+      until: _conf.json.CountOfConflicts | int == 0
+      retries: 120
+      delay: 5
+
+    - name: Wait for replication to settle
+      ansible.builtin.include_tasks: ../rkc-common/wait_parity.yml
+      vars:
+        parity_nodes: "{{ rk_nodes }}"
+        parity_db: "{{ rk_db }}"
+        parity_fields: [CountOfDocuments, CountOfRevisionDocuments]
+        parity_timeout_secs: "{{ rk_parity_timeout_secs }}"
+
+    - name: Revision tombstones on every node (every cleanup done, cleaner not yet run on 1c)
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: "{{ rk_nodes }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        rk_rev_after_cleanup: "{{ rev_tombstones }}"
+        rk_new_count: "{{ (rk_new_tombstones.values() | first | int) - (rk_rev_fast_after_first_clean.values() | first | int) }}"
+
+    # 1a / 1b: the cleaner has not run since the rounds.  1c: only check 1 ran its cleaner, and it
+    # kept everything -- so 1c holds its 6.2 tombstones, the enforce's and the new ones it received
+    # after the reconnect.
+    - name: Assert the finished nodes kept the new tombstones and {{ rk_slow_node }} received them
+      ansible.builtin.assert:
+        that:
+          - _fast_short | length == 0
+          - rk_rev_after_cleanup[rk_slow_node] | int >= (rk_rev_before[rk_slow_node] | int) + (rk_enforce_deletes | int) + (rk_new_count | int)
+        fail_msg: >-
+          revision tombstones now {{ rk_rev_after_cleanup }}; expected at least {{ rk_new_tombstones }} on
+          {{ rk_fast_nodes | join(', ') }} and {{ rk_rev_before[rk_slow_node] }} (6.2) + {{ rk_enforce_deletes }}
+          (enforce) + {{ rk_new_count }} (written while cut off) on {{ rk_slow_node }}
+      vars:
+        _fast_short: >-
+          {%- set out = [] -%}
+          {%- for n in rk_fast_nodes if rk_rev_after_cleanup[n] | int < rk_new_tombstones[n] | int -%}
+          {%- set _ = out.append(n) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Fingerprint the checked docs on every node (after; attachments read back)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ item }}"
+        db_name: "{{ rk_db }}"
+        ids: "{{ rk_checked }}"
+        verify_attachment_content: true
+      loop: "{{ rk_nodes }}"
+      register: _fpa
+
+    - name: Keep the fingerprints
+      ansible.builtin.set_fact:
+        fp_after: "{{ _fpa.results[0].fingerprints }}"
+
+    # Pruned docs got one write while 1c was cut off: still exactly keep revisions, the same on every
+    # node -- a node that missed a new tombstone would keep the pruned revision (keep + 1).
+    # Enforced docs: exactly the new keep on every node (1c applied the enforce's deletions).
+    # Conflict docs: more revisions than on 6.2 (both writes + the resolution).  Whether they are the
+    # same on every node is checked below, regardless of order: a node lists revisions in the order it
+    # stored them, and 1c stored its own conflict write before it received 1a's.
+    # Every other checked doc: the 6.2 revisions.
+    - name: Assert Pruned / Enforced at their keep, Conflict resolved, other docs = 6.2, identical on all three nodes
+      ansible.builtin.assert:
+        that:
+          - _bad | length == 0
+          - _fpa.results | map(attribute='attachments_checked') | unique | list | length == 1
+        fail_msg: >-
+          wrong docs (node: first 20): {{ _bad }};
+          attachments read back per node {{ _fpa.results | map(attribute='attachments_checked') | list }}
+      vars:
+        _bad: >-
+          {%- set out = {} -%}
+          {%- for r in _fpa.results -%}
+          {%- set diff = [] -%}
+          {%- for k in rk_checked -%}
+          {%- set f = r.fingerprints[k] -%}
+          {%- if k.startswith(rk_prefix_pruned) -%}
+          {%- if f.count != rk_pruned_keep | int -%}{%- set _ = diff.append(k ~ ': ' ~ f.count ~ ' revisions, keep ' ~ rk_pruned_keep) -%}
+          {%- elif f != fp_after[k] -%}{%- set _ = diff.append(k ~ ': differs from ' ~ rk_nodes[0]) -%}{%- endif -%}
+          {%- elif k.startswith(rk_prefix_enforced) -%}
+          {%- if f.count != rk_enforced_keep | int -%}{%- set _ = diff.append(k ~ ': ' ~ f.count ~ ' revisions, enforced keep ' ~ rk_enforced_keep) -%}
+          {%- elif f != fp_after[k] -%}{%- set _ = diff.append(k ~ ': differs from ' ~ rk_nodes[0]) -%}{%- endif -%}
+          {%- elif k.startswith(rk_prefix_conflict) -%}
+          {%- if f.count <= fp_before[k].count -%}{%- set _ = diff.append(k ~ ': ' ~ f.count ~ ' revisions, 6.2 had ' ~ fp_before[k].count ~ ' (the conflict writes left none)') -%}{%- endif -%}
+          {%- elif f != fp_before[k] -%}{%- set _ = diff.append(k ~ ': ' ~ fp_before[k].count ~ ' -> ' ~ f.count) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if diff -%}{%- set _ = out.update({r.item: diff[:20] ~ ' (' ~ diff | length ~ ' docs)'}) -%}{%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: "Check 3: read the Conflict docs' revisions on every node"
+      ansible.builtin.uri:
+        url: "https://{{ item.0 }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/revisions?id={{ item.1 | urlencode }}&pageSize=1024"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes | product(rk_conflict_ids) | list }}"
+      loop_control: { label: "{{ item.0 }} {{ item.1 }}" }
+      register: _crev
+
+    - name: "Check 3: count the conflict revisions per node"
+      ansible.builtin.set_fact:
+        rk_conflict_flags: >-
+          {%- set out = {} -%}
+          {%- for n in rk_nodes -%}{%- set _ = out.update({n: {'conflicted': 0, 'resolved': 0, 'docs_with_any': 0}}) -%}{%- endfor -%}
+          {%- for r in _crev.results -%}
+          {%- set c = namespace(conf=0, res=0) -%}
+          {%- for x in r.json.Results -%}
+          {%- set fl = x['@metadata']['@flags'] | default('') -%}
+          {%- if 'Conflicted' in fl -%}{%- set c.conf = c.conf + 1 -%}{%- endif -%}
+          {%- if 'Resolved' in fl -%}{%- set c.res = c.res + 1 -%}{%- endif -%}
+          {%- endfor -%}
+          {%- set o = out[r.item.0] -%}
+          {%- set _ = o.update({'conflicted': o.conflicted + c.conf, 'resolved': o.resolved + c.res,
+                                'docs_with_any': o.docs_with_any + (1 if c.conf + c.res > 0 else 0)}) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: "Check 3: assert every Conflict doc went through a conflict, on every node"
+      ansible.builtin.assert:
+        that: rk_conflict_flags.values() | map(attribute='docs_with_any') | unique | list == [rk_conflict_ids | length]
+        fail_msg: >-
+          per node, revisions flagged Conflicted / Resolved and docs with either: {{ rk_conflict_flags }};
+          expected all {{ rk_conflict_ids | length }} Conflict docs to have one on every node (else the
+          conflict never happened and check 3 proved nothing)
+
+    # The same revisions on every node -- compared as a set (sorted), not in the order each node lists
+    # them.  Compared: each revision's body version (what the fingerprint compares).  The flags are only
+    # shown, since some (FromReplication) differ by node.
+    - name: "Check 3: assert every Conflict doc has the same revisions on every node (in any order)"
+      ansible.builtin.assert:
+        that: _cdiff | length == 0
+        fail_msg: >-
+          Conflict docs whose revisions differ between nodes ({{ _cdiff | length }} docs; first 5, each
+          node's revisions as [v, flags], sorted): {{ _cdiff[:5] }}
+      vars:
+        _crevs: >-
+          {%- set out = {} -%}
+          {%- for r in _crev.results -%}
+          {%- set revs = [] -%}
+          {%- for x in r.json.Results -%}
+          {%- set _ = revs.append([x.v | default('') | string, x['@metadata']['@flags'] | default('')]) -%}
+          {%- endfor -%}
+          {%- set _ = out.setdefault(r.item.1, {}).update({r.item.0: revs | sort}) -%}
+          {%- endfor -%}
+          {{ out }}
+        _cdiff: >-
+          {%- set out = [] -%}
+          {%- for id in rk_conflict_ids -%}
+          {%- set per = _crevs[id] -%}
+          {%- set vs = [] -%}
+          {%- for n in per -%}{%- set _ = vs.append(per[n] | map('first') | list | string) -%}{%- endfor -%}
+          {%- if rk_nodes | reject('in', per) | list | length > 0 or vs | unique | list | length > 1 -%}
+          {%- set _ = out.append({'id': id, 'revisions': per}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Read /stats on every node (after)
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      loop: "{{ rk_nodes }}"
+      register: _stats_after
+
+    - name: Revisions the conflicts added
+      ansible.builtin.set_fact:
+        rk_conflict_added: >-
+          {%- set n = namespace(c=0) -%}
+          {%- for k in rk_conflict_ids -%}{%- set n.c = n.c + fp_after[k].count - fp_before[k].count -%}{%- endfor -%}
+          {{ n.c }}
+
+    # Revisions: 6.2 - the enforce's deletions + the conflict revisions (Pruned docs stay at keep).
+    - name: Assert docs unchanged, revisions = 6.2 - {{ rk_enforce_deletes }} enforced + conflict revisions, no conflicts
+      ansible.builtin.assert:
+        that: _bad | length == 0
+        fail_msg: "{{ _bad }}"
+      vars:
+        _bad: >-
+          {%- set out = [] -%}
+          {%- for r in _stats_after.results -%}
+          {%- set b = stats_before[r.item] -%}
+          {%- set want = {'CountOfDocuments': b.CountOfDocuments | int,
+                          'CountOfRevisionDocuments': (b.CountOfRevisionDocuments | int) - (rk_enforce_deletes | int) + (rk_conflict_added | int)} -%}
+          {%- for f, w in want.items() if r.json[f] | int != w -%}
+          {%- set _ = out.append(r.item ~ ': ' ~ f ~ ' ' ~ r.json[f] ~ ', expected ' ~ w ~ ' (6.2: ' ~ b[f] ~ ')') -%}
+          {%- endfor -%}
+          {%- if r.json.CountOfConflicts | int != 0 -%}{%- set _ = out.append(r.item ~ ': ' ~ r.json.CountOfConflicts ~ ' conflicts') -%}{%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: No orphan revisions on any node
+      ravendb_diagnostic:
+        kind: orphan_revisions
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        db_name: "{{ rk_db }}"
+        nodes: "{{ rk_nodes }}"
+        assert_mode: true
+
+    # Every node's key cleanup is done, so the tombstone cleaner may now delete every revision tombstone.
+    - name: Run the tombstone cleaner on every node
+      ansible.builtin.uri:
+        url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        timeout: 600
+      loop: "{{ rk_nodes }}"
+      register: _final_clean
+
+    - name: Revision tombstones on every node (after the final cleaner run)
+      ansible.builtin.include_tasks: rev_tombstones.yml
+      vars: { rt_nodes: "{{ rk_nodes }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        rk_rev_final: "{{ rev_tombstones }}"
+
+    - name: Assert the cleaner deleted every revision tombstone once every cleanup was done
+      ansible.builtin.assert:
+        that: rk_rev_final.values() | max == 0
+        fail_msg: >-
+          revision tombstones left after the final cleaner run: {{ rk_rev_final }} (cleaner reported
+          {{ dict(rk_nodes | zip(_final_clean.results | map(attribute='json.Value'))) }} deleted).
+          Every key cleanup is done, so nothing should keep them.
+
+    - name: Fingerprint the checked docs on every node (after the final cleaner run)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ item }}"
+        db_name: "{{ rk_db }}"
+        ids: "{{ rk_checked }}"
+      loop: "{{ rk_nodes }}"
+      register: _fpf
+
+    # Each node against ITSELF before the cleaner run: a node lists a Conflict doc's revisions in the
+    # order it stored them, so the nodes differ from each other there (checked above, in any order).
+    - name: Assert the revisions did not change on any node
+      ansible.builtin.assert:
+        that: _changed | length == 0
+        fail_msg: "revisions changed by the tombstone cleaner (node: first 20 docs): {{ _changed }}"
+      vars:
+        _changed: >-
+          {%- set out = {} -%}
+          {%- for r in _fpf.results -%}
+          {%- set before = (_fpa.results | selectattr('item', 'equalto', r.item) | first).fingerprints -%}
+          {%- set diff = [] -%}
+          {%- for k in rk_checked if r.fingerprints[k] != before[k] -%}
+          {%- set _ = diff.append(k ~ ': ' ~ before[k].count ~ ' -> ' ~ r.fingerprints[k].count ~ ' revisions') -%}
+          {%- endfor -%}
+          {%- if diff -%}{%- set _ = out.update({r.item: diff[:20] ~ ' (' ~ diff | length ~ ' docs)'}) -%}{%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Save the report -> {{ rk_report_json }}
+      ansible.builtin.copy:
+        dest: "{{ rk_report_json }}"
+        mode: "0644"
+        content: >-
+          {{ {'from': v_before, 'to': v_after, 'nodes': rk_nodes, 'slow_node': rk_slow_node,
+              'slow_disk': {'iops': rk_slow_iops, 'mbps': rk_slow_mbps}, 'db': rk_db,
+              'dataset': {'docs': rk_expected | length, 'revisions': rk_expected.values() | sum},
+              'cleanup': rk_cleanup, 'cut_off': {'at': rk_cut_off_at, 'reconnected_at': rk_reconnected_at,
+                                                  'pruned_docs_written': rk_pruned | length},
+              'cleaner_rounds': rk_rounds, 'slow_node_window': rk_window,
+              'check1_slow_own_cleaner': rk_c1,
+              'check2_enforce': rk_c2 | combine({'deleted_revisions': rk_enforce_deletes | int}),
+              'check3_conflicts': {'revisions_added': rk_conflict_added | int, 'flags_per_node': rk_conflict_flags},
+              'revision_tombstones': {'on_6.2': rk_rev_before,
+                                      'fast_before_first_cleaner': rk_rev_fast_before_first_clean,
+                                      'fast_after_first_cleaner': rk_rev_fast_after_first_clean,
+                                      'fast_after_writes': rk_new_tombstones,
+                                      'after_every_cleanup': rk_rev_after_cleanup,
+                                      'after_final_cleaner': rk_rev_final},
+              'stats_before': stats_before,
+              'stats_after': dict(rk_nodes | zip(_stats_after.results | map(attribute='json')))} | to_nice_json }}
+
+    - name: "RESULT: one slow node in a cluster -- PASSED"
+      ansible.builtin.debug:
+        msg:
+          - "PASSED: {{ rk_slow_node }} cleaned {{ ((rk_cleanup[rk_slow_node].done - rk_cleanup[rk_slow_node].first) / 60) | round(1) }} min; {% for n in rk_fast_nodes %}{{ n }} {{ ((rk_cleanup[n].done - rk_cleanup[n].first) / 60) | round(1) }} min{{ ', ' if not loop.last }}{% endfor %}"
+          - "OK  check 1: {{ rk_slow_node }}'s own cleaner, run mid-cleanup with replication caught up, kept all {{ rk_c1.revision_tombstones }} of its revision tombstones (deleted {{ rk_c1.deleted }} other tombstones)"
+          - "OK  check 2: enforce on {{ rk_nodes[0] }} deleted {{ rk_enforce_deletes }} revisions; {{ rk_slow_node }} applied them mid-cleanup; every {{ rk_enforced_shape.collection }} doc at exactly {{ rk_enforced_keep }} on every node"
+          - "INFO  the first cleaner run on {{ rk_fast_nodes | join(', ') }}: revision tombstones {{ rk_rev_fast_before_first_clean }} -> {{ rk_rev_fast_after_first_clean }} (tombstones every node had received)"
+          - "OK  {{ rk_slow_node }} cut off for {{ ((rk_reconnected_at | int - rk_cut_off_at | int) / 60) | round(1) }} min; {{ rk_new_count }} new revision tombstones on {{ rk_fast_nodes | join(', ') }} kept through {{ rk_rounds | selectattr('slow_cleaning') | list | length }} cleaner round(s) while it was still cleaning; it received them -- {{ rk_pruned | length }} Pruned docs at exactly {{ rk_pruned_keep }} on every node"
+          - "OK  check 3: {{ rk_conflict_ids | length }} docs written on {{ rk_nodes[0] }} and the cut-off {{ rk_slow_node }}, resolved mid-cleanup: no conflicts left, {{ rk_conflict_added }} revisions added, Conflicted + Resolved revisions on every node {{ rk_conflict_flags }}"
+          - "OK  other checked docs = 6.2; all three nodes identical; docs unchanged, revisions = 6.2 - enforced + conflict revisions; no orphans, no cleanup error; then the cleaner deleted every revision tombstone and the revisions stayed the same"
+          - "Report: {{ rk_report_json }}"

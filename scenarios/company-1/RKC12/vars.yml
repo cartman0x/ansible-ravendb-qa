@@ -1,0 +1,44 @@
+# scenarios/company-1/RKC12/vars.yml -- inputs for rkc12.yml (restore a 6.2 snapshot on the
+# build under test).  Every key can be overridden with -e on the command line.
+
+rs_node: "1a"
+rs_src_db: db_src          # written on 6.2, snapshotted, then deleted (before the upgrade)
+rs_db: db_restored         # the snapshot restored on the build under test
+
+# Local folder for the snapshot, on the lab's shared backups volume (mounted at /backups in the
+# container; it survives the upgrade, teardown removes it).  A timestamp is appended.
+rs_backup_root: /backups/rkc12
+
+# Revisions policy and tombstone timer -- same meaning as RKC2 (see RKC2/vars.yml).
+rs_default_keep: 1000000
+rs_pruned_keep: 3
+rs_excess_keep: 3
+rs_tombstone_cleanup_interval_min: 100000
+
+# Dataset: RKC2's shapes, with twice the pruned docs, so the key cleanup is still busy with
+# revision tombstones when the tombstone cleaner is run right after the restore.
+rs_shapes:
+  - { name: att,    prefix: rkc12/att,    collection: Att,    docs: 20, revs: 200,  att_docs: 10, att_every: 20,  att_size: 4096 }
+  - { name: pruned, prefix: rkc12/pruned, collection: Pruned, docs: 40, revs: 5000, att_docs: 5,  att_every: 500, att_size: 2048 }
+  - { name: excess, prefix: rkc12/excess, collection: Excess, docs: 10, revs: 50 }
+
+# Right after the restore the scenario runs the tombstone cleaner.  If the key cleanup is not done
+# at that moment, every revision tombstone must survive it.
+#   required -- fail if the key cleanup was already done (nothing was tested)
+#   optional -- report it, don't fail
+rs_early_cleaner: required
+
+# Slow the disk right before the restore (rkc-common/io_cap.yml, as in RKC10/RKC15), so the cleanup
+# of this small dataset is still running when the tombstone cleaner runs.  Lower = slower.  The
+# snapshot itself is small, so the restore stays quick.  0 and 0 = no cap.
+rs_io_iops: 200
+rs_io_mbps: 20
+
+# After the restore: how long to wait for the key cleanup's first log line for rs_db.  None at all
+# means the server never started it (the bug this test is about), so fail early.
+rs_cleanup_start_secs: 120
+rs_restore_timeout_secs: 900
+
+# Loader tuning.
+rs_loader_threads: 8
+rs_loader_batch: 1000

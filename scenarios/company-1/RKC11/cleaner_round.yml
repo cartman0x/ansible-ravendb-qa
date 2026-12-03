@@ -1,0 +1,62 @@
+# scenarios/company-1/RKC11/cleaner_round.yml -- task file, one round while the slow node is cut off
+# and still cleaning.  Runs the tombstone cleaner on the finished nodes, then asserts they kept every
+# revision tombstone 1c has not received yet.  The slow node's state is read before/after: the round
+# counts only if it was still cleaning the whole time.
+# Requires: rk_round, plus rkc11.yml's facts.  Appends to rk_rounds.
+
+- name: Round {{ rk_round }} -- {{ rk_slow_node }} before the tombstone cleaner
+  ansible.builtin.include_tasks: slow_state.yml
+  vars: { ss_label: "round {{ rk_round }} -- before" }
+
+- name: Keep it
+  ansible.builtin.set_fact:
+    _round_slow_before: "{{ rk_slow.cleaning }}"
+
+- name: Round {{ rk_round }} -- run the tombstone cleaner on {{ rk_fast_nodes | join(', ') }}
+  ansible.builtin.uri:
+    url: "https://{{ item }}.{{ ravendb_domain }}:443/databases/{{ rk_db }}/admin/tombstones/cleanup"
+    method: POST
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    timeout: 600
+  loop: "{{ rk_fast_nodes }}"
+  register: _clean
+
+- name: Round {{ rk_round }} -- count the finished nodes' revision tombstones
+  ansible.builtin.include_tasks: rev_tombstones.yml
+  vars: { rt_nodes: "{{ rk_fast_nodes }}" }
+
+- name: Round {{ rk_round }} -- {{ rk_slow_node }} after
+  ansible.builtin.include_tasks: slow_state.yml
+  vars: { ss_label: "round {{ rk_round }} -- after" }
+
+- name: Round {{ rk_round }} -- record it
+  ansible.builtin.set_fact:
+    rk_rounds: >-
+      {{ rk_rounds + [{
+           'round': rk_round | int,
+           'at': lookup('pipe', 'date +%s') | int,
+           'slow_cleaning': (_round_slow_before | bool) and (rk_slow.cleaning | bool),
+           'slow_progress': rk_slow.last,
+           'deleted': dict(rk_fast_nodes | zip(_clean.results | map(attribute='json.Value'))),
+           'revision_tombstones': rev_tombstones}] }}
+
+- name: Round {{ rk_round }} -- assert the finished nodes kept the tombstones {{ rk_slow_node }} has not received
+  ansible.builtin.assert:
+    that: rev_tombstones == rk_new_tombstones
+    fail_msg: >-
+      Round {{ rk_round }}: while {{ rk_slow_node }} was cut off
+      ({{ 'and still cleaning' if rk_rounds[-1].slow_cleaning else 'its cleanup finished during this round' }}),
+      the tombstone cleaner on {{ rk_fast_nodes | join(', ') }} deleted revision tombstones it had not
+      received: {{ rk_new_tombstones }} after the writes -> {{ rev_tombstones }} now; the cleaner
+      reported {{ rk_rounds[-1].deleted }} deleted.  {{ rk_slow_node }}'s last progress line:
+      {{ rk_rounds[-1].slow_progress }}
+
+- name: Round {{ rk_round }} -- {{ 'OK' if rk_rounds[-1].slow_cleaning else 'OK (but ' ~ rk_slow_node ~ ' had finished -- does not count)' }}
+  ansible.builtin.debug:
+    msg: "{{ rk_rounds[-1] }}"
+
+- name: Wait {{ rk_cleaner_round_interval_secs }}s before the next round
+  ansible.builtin.pause:
+    seconds: "{{ rk_cleaner_round_interval_secs | int }}"
+  when: rk_round | int < rk_cleaner_rounds | int

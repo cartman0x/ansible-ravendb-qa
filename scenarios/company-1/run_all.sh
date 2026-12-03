@@ -6,7 +6,8 @@
 #   <v62_version>   6.2 version every lab starts on, e.g. 6.2.20
 #   <deb>           the build under test (.deb), e.g. builds/raven-pr23962.deb
 # Options:
-#   --tests "A B"   tests to run, in order (default: "RKC1 RKC2 RKC6 RKC9 RKC4 RKC8 RKC5 RKC10 RKC7" -- the
+#   --tests "A B"   tests to run, in order (default: "RKC1 RKC2 RKC6 RKC9 RKC4 RKC8 RKC11 RKC12 RKC14
+#                   RKC15 RKC5 RKC10 RKC7" -- the
 #                   quick correctness tests first, so a basic failure shows in minutes)
 #                   RKC4-repro = RKC4 against a RELEASED version (--repro-version): expects the bug
 #                   to REPRODUCE (proves the test can catch it); plain RKC4 expects the .deb to FIX it.
@@ -48,7 +49,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 V62="${POS[0]:-}"; DEB="${POS[1]:-}"
-DEFAULT_TESTS="RKC1 RKC2 RKC6 RKC9 RKC4 RKC8 RKC5 RKC10 RKC7"
+DEFAULT_TESTS="RKC1 RKC2 RKC6 RKC9 RKC4 RKC8 RKC11 RKC12 RKC14 RKC15 RKC5 RKC10 RKC7"
 [ -n "$TESTS" ] || { TESTS="$DEFAULT_TESTS"; [ "$KAIJU" = 1 ] && TESTS="$TESTS RKC3"; }
 [ -n "$V62" ] && [ -n "$DEB" ] || usage
 [[ "$V62" =~ ^6\.2\.[0-9]+$ ]] || { echo "ERROR: v62_version must look like 6.2.N (got '$V62')"; exit 2; }

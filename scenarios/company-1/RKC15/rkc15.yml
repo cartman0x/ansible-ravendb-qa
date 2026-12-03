@@ -1,0 +1,834 @@
+##################################################################################################
+# scenarios/company-1/RKC15/rkc15.yml -- OPERATIONS WHILE THE KEY CLEANUP RUNS, 6.2 -> v_new, ONE node,
+# Docker mode only: purge-on-delete, writes to collections with different revisions settings, and
+# a restart -- all in one cleanup.
+#
+# Why:
+#   * purge-on-delete deletes all revisions of a document at once -- the one deletion that does not
+#     wait for the cleanup (RevisionsStorage.cs:606-607): it must find revisions under the 6.2 key, the
+#     new key, or halfway; one found under neither makes DeleteRevisionFromTable read an empty row
+#     (RevisionsStorage.cs:952-957), the function the 7.2.7 bug failed in (RKC4);
+#   * every other kind of pruning -- keep N, a cap per write, an age, keep + age, disabled -- must wait
+#     until the cleanup passed the document, then catch up (RevisionsStorage.cs:766-791);
+#   * a restart right after the document the cleanup is on was purged: the cleanup must continue
+#     from its saved position, past a document that no longer exists, and not start over.
+#
+# The cleanup walks documents in id order and names the one it is on in every progress line; the
+# ids put the documents in groups (vars.yml), and ops_trigger.sh acts at two moments:
+#   moment 1 (on the filler): purge BEHIND (moved) and AHEAD (not reached) docs, write some AHEAD ids
+#            again, write every LATE doc of the setting collections once (no pruning allowed yet);
+#   moment 2 (on the IN-PROGRESS doc): purge it, restart RavenDB, run the tombstone cleaner.
+#
+# What fails:
+#   - a delete or write answers anything but 204 / 201 (e.g. HTTP 500), or the cleanup logs an error;
+#   - the cleanup starts over after the restart;
+#   - a purged doc still has revisions, by id or by its old change vectors; a written-again doc has
+#     more than its new revisions; a LATE doc lost a revision before the cleanup passed it;
+#   - untouched docs changed; attachments of purged revisions left behind; revision tombstones lost
+#     or extra; orphan revisions;
+#   - after the cleanup, a write leaves a count other than its collection's setting gives;
+#   - the cleanup runs again after a later restart.
+#
+# RUN (lab already on 6.2; run.sh in this folder builds the lab and runs this)
+#   ansible-playbook scenarios/company-1/RKC15/rkc15.yml -K \
+#       -e custom_build=$PWD/builds/raven-prNNN.deb --skip-tags download
+##################################################################################################
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Operations during the cleanup -- pre -- validate inputs and show plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - custom_build is defined
+          - custom_build is match('^https?://') or custom_build is file
+          - "'download' in ansible_skip_tags"
+          - target_mode | default('docker') == 'docker'
+          - pd_groups | map(attribute='role') | sort == ['ahead', 'behind', 'filler', 'gone62', 'inprogress', 'keep']
+          - (pd_groups | selectattr('role', '==', 'inprogress') | first).docs == 1
+          - pd_recreate_docs | int <= (pd_groups | selectattr('role', '==', 'ahead') | first).docs
+          - _walk == _walk | sort
+          - pd_collections | map(attribute='revs') | max < pd_no_limit | int
+        fail_msg: >-
+          Required: -e custom_build=<v_new .deb> AND --skip-tags download, Docker mode.  pd_groups needs
+          exactly the roles gone62, behind, filler, inprogress, ahead, keep, with ONE in-progress doc and at
+          least pd_recreate_docs ahead docs; and the ids must sort in the walk order of vars.yml: {{ _walk }}
+      vars:
+        _walk: >-
+          {{ [(pd_groups | selectattr('role', '==', 'gone62') | first).prefix,
+              (pd_groups | selectattr('role', '==', 'behind') | first).prefix, pd_early_prefix,
+              (pd_groups | selectattr('role', '==', 'filler') | first).prefix,
+              (pd_groups | selectattr('role', '==', 'inprogress') | first).prefix,
+              (pd_groups | selectattr('role', '==', 'ahead') | first).prefix, pd_late_prefix,
+              (pd_groups | selectattr('role', '==', 'keep') | first).prefix] }}
+
+    - name: Compute the documents and the expected revision counts
+      ansible.builtin.set_fact:
+        base_url: "https://{{ pd_node }}.{{ ravendb_domain }}:443"
+        repo_root: "{{ playbook_dir }}/../../.."
+        pd_ids: >-
+          {%- set out = {} -%}
+          {%- for g in pd_groups -%}
+          {%- set _ = out.update({g.role: range(g.docs | int) | map('string') | map('regex_replace', '^', g.prefix ~ '/') | list}) -%}
+          {%- endfor -%}
+          {{ out }}
+        # loader shapes: the purge groups, then each setting collection's early and late docs
+        pd_shapes: >-
+          {%- set out = [] -%}
+          {%- for g in pd_groups -%}
+          {%- set _ = out.append({'name': g.role, 'prefix': g.prefix, 'collection': g.collection, 'docs': g.docs,
+                                  'revs': g.revs, 'att_docs': g.att_docs | default(0), 'att_every': g.att_every | default(0)}) -%}
+          {%- endfor -%}
+          {%- for grp in [pd_early_prefix, pd_late_prefix] -%}{%- for c in pd_collections -%}
+          {%- set _ = out.append({'name': grp.split('/')[-1] ~ '/' ~ c.name, 'prefix': grp ~ '/' ~ (c.name | lower),
+                                  'collection': c.name, 'docs': pd_docs_per_group | int, 'revs': c.revs,
+                                  'att_docs': 0, 'att_every': 0}) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+        # {id: collection} of the setting collections' early and late docs
+        pd_early: >-
+          {%- set out = {} -%}
+          {%- for c in pd_collections -%}{%- for n in range(pd_docs_per_group | int) -%}
+          {%- set _ = out.update({pd_early_prefix ~ '/' ~ (c.name | lower) ~ '/' ~ n: c.name}) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+        pd_late: >-
+          {%- set out = {} -%}
+          {%- for c in pd_collections -%}{%- for n in range(pd_docs_per_group | int) -%}
+          {%- set _ = out.update({pd_late_prefix ~ '/' ~ (c.name | lower) ~ '/' ~ n: c.name}) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+        pd_by_name: "{{ dict(pd_collections | map(attribute='name') | zip(pd_collections)) }}"
+
+    - name: Name the id lists, the settings and the expected counts
+      ansible.builtin.set_fact:
+        pd_recreate_ids: "{{ pd_ids.ahead[:pd_recreate_docs | int] }}"
+        pd_deleted_ids: "{{ pd_ids.behind + pd_ids.ahead + pd_ids.inprogress }}"        # purged during the cleanup
+        pd_all_ids: "{{ pd_ids.behind + pd_ids.filler + pd_ids.inprogress + pd_ids.ahead + pd_ids.keep
+                        + pd_early.keys() | list + pd_late.keys() | list }}"           # every doc of the baseline
+        pd_untouched_ids: "{{ pd_ids.filler + pd_ids.keep + pd_early.keys() | list }}"  # nothing done to them during the cleanup
+        pd_disabled_ids: >-
+          {{ (pd_early | dict2items + pd_late | dict2items)
+             | selectattr('value', 'in', pd_collections | selectattr('force_create', 'defined') | map(attribute='name') | list)
+             | map(attribute='key') | list }}
+        # revision count of every doc on 6.2
+        pd_expected: >-
+          {%- set out = {} -%}
+          {%- for g in pd_groups -%}{%- for n in range(g.docs | int) -%}
+          {%- set with_att = n < g.att_docs | default(0) | int and g.att_every | default(0) | int > 0 -%}
+          {%- set _ = out.update({g.prefix ~ '/' ~ n: g.revs | int + ((g.revs | int // g.att_every | int) if with_att else 0)}) -%}
+          {%- endfor -%}{%- endfor -%}
+          {%- for k, coll in (pd_early | combine(pd_late)).items() -%}
+          {%- set c = pd_by_name[coll] -%}
+          {%- set _ = out.update({k: c.revs + (1 if c.force_create | default(false) else 0)}) -%}
+          {%- endfor -%}
+          {{ out }}
+        # the setting each collection ends with on 6.2; config: null -> the Default
+        pd_final_config: >-
+          {%- set out = {'Purge': {'keep': pd_no_limit | int, 'max_age_secs': 0, 'purge_on_delete': true},
+                         'Filler': {'keep': pd_no_limit | int, 'max_age_secs': 0}} -%}
+          {%- for c in pd_collections if c.config -%}{%- set _ = out.update({c.name: c.config}) -%}{%- endfor -%}
+          {{ out }}
+
+    - name: Keep the deleted-and-not-written-again ids and the late docs' growth
+      ansible.builtin.set_fact:
+        pd_gone_ids: "{{ pd_deleted_ids | difference(pd_recreate_ids) }}"
+        # revisions the moment-1 writes add to the late docs (Disabled: none)
+        pd_late_growth: >-
+          {%- set acc = [] -%}
+          {%- for k, coll in pd_late.items() -%}{%- set _ = acc.append(pd_by_name[coll].expect_during - pd_expected[k]) -%}{%- endfor -%}
+          {{ acc | sum }}
+
+    - name: Show plan
+      ansible.builtin.debug:
+        msg:
+          - "Plan -- operations while the key cleanup runs:  node={{ pd_node }}  db={{ pd_db }}  v_new={{ custom_build }}"
+          - "docs             {{ pd_all_ids | length }}, {{ pd_all_ids | map('extract', pd_expected) | sum }} revisions ({{ pd_ids.gone62 | length }} more purged on 6.2)"
+          - "moment 1         purge {{ pd_ids.behind | length }} behind + {{ pd_ids.ahead | length }} ahead ({{ pd_recreate_ids | length }} written again), write {{ pd_late | length }} late docs"
+          - "moment 2         purge {{ pd_ids.inprogress[0] }}, restart RavenDB"
+          - "settings         {{ pd_final_config }}, Default keep {{ pd_default_keep }}"
+          - "disk cap         {{ pd_io_iops }} IOPS / {{ pd_io_mbps }} MB/s"
+
+
+- name: Operations during the cleanup -- step 1 -- write on 6.2, set the settings, record the baseline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  vars:
+    _conn: &conn1
+      ravendb_domain: "{{ ravendb_domain }}"
+      client_cert: "{{ cert_dir }}/client.pem"
+      ca_cert: "{{ cert_ca_crt }}"
+      target: "{{ pd_node }}"
+      db_name: "{{ pd_db }}"
+  tasks:
+    - name: Read server version
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_before
+
+    - name: Assert the node is on 6.2
+      ansible.builtin.assert:
+        that: v_before.json.FullVersion is match('^6\.2\.')
+        fail_msg: "Expected a 6.2 node, got {{ v_before.json.FullVersion }} -- install with -e rdb_version=6.2.x"
+
+    - name: Create {{ pd_db }} with the tombstone cleaner's timer off
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/databases?replicationFactor=1"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          DatabaseName: "{{ pd_db }}"
+          Settings:
+            Tombstones.CleanupIntervalInMin: "{{ pd_tombstone_cleanup_interval_min | string }}"
+        status_code: [201]
+
+    - name: Wait for {{ pd_db }} to come online
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _online
+      retries: 30
+      delay: 2
+      until: _online is succeeded
+
+    - name: Revisions with NO limit while writing (Purge purges on delete)
+      ravendb_revisions:
+        <<: *conn1
+        default_keep: "{{ pd_no_limit | int }}"
+        default_max_age_secs: 0
+        collections_config: >-
+          {{ {'Purge': {'keep': pd_no_limit | int, 'max_age_secs': 0, 'purge_on_delete': true},
+              'Filler': {'keep': pd_no_limit | int, 'max_age_secs': 0}} }}
+
+    - name: Write every group
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ repo_root }}/scripts/revisions_loader.py"
+          - --target={{ pd_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ pd_db }}
+          - --collection={{ item.collection }}
+          - --id-prefix={{ item.prefix }}
+          - --docs={{ item.docs }}
+          - --revs={{ item.revs }}
+          - --att-docs={{ item.att_docs }}
+          - --att-every={{ item.att_every }}
+          - --att-size={{ pd_att_size }}
+          - --threads={{ pd_loader_threads }}
+          - --batch={{ pd_loader_batch }}
+      loop: "{{ pd_shapes }}"
+      loop_control: { label: "{{ item.name }}" }
+      changed_when: true
+
+    # A new setting deletes nothing until each doc's next write.
+    - name: Give each collection its own setting (Default keep {{ pd_default_keep }})
+      ravendb_revisions:
+        <<: *conn1
+        default_keep: "{{ pd_default_keep | int }}"
+        default_max_age_secs: 0
+        collections_config: "{{ pd_final_config }}"
+      register: _config
+
+    # Disabled: a write makes no revision; a forced one does (flag ForceCreated) -- the cleanup treats
+    # ForceCreated revisions on their own (RevisionsKeyCleaner.cs:497).
+    - name: Disabled docs -- write once (disabled -- no revision)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/docs?id={{ item | urlencode }}"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body: { v: "before-force", "@metadata": { "@collection": "Disabled" } }
+        status_code: [201]
+      loop: "{{ pd_disabled_ids }}"
+
+    - name: Disabled docs -- force a revision of that write (flag ForceCreated)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/bulk_docs"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          Commands: >-
+            {%- set out = [] -%}
+            {%- for id in pd_disabled_ids -%}{%- set _ = out.append({'Type': 'ForceRevisionCreation', 'Id': id, 'ChangeVector': none}) -%}{%- endfor -%}
+            {{ out }}
+        status_code: [201]
+
+    - name: Make the change-vector folder {{ pd_cv_dir }}
+      ansible.builtin.file:
+        path: "{{ pd_cv_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Save the change vectors of the docs purged on 6.2
+      ravendb_revisions_fingerprint:
+        <<: *conn1
+        ids: "{{ pd_ids.gone62 }}"
+        save_change_vectors_to: "{{ pd_cv_dir }}/gone62.txt"
+      register: _gone62
+
+    - name: Delete them on 6.2 (purge-on-delete)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/docs?id={{ item | urlencode }}"
+        method: DELETE
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        status_code: [204]
+      loop: "{{ pd_ids.gone62 }}"
+
+    # Proves the absent check itself: on 6.2 the purge must leave none of them.
+    - name: Check their change vectors are gone on 6.2
+      ravendb_revisions_fingerprint:
+        <<: *conn1
+        ids: []
+        cv_batch: "{{ pd_cv_batch | int }}"
+        absent_change_vectors_from: ["{{ pd_cv_dir }}/gone62.txt"]
+      register: _gone62_absent
+
+    - name: Assert 6.2 purged them
+      ansible.builtin.assert:
+        that:
+          - _gone62.change_vectors_saved | int == pd_ids.gone62 | map('extract', pd_expected) | sum
+          - _gone62_absent.absent_found_count | int == 0
+        fail_msg: >-
+          SET-UP PROBLEM (6.2, not the build under test): saved {{ _gone62.change_vectors_saved }} change vectors,
+          {{ _gone62_absent.absent_found_count }} still found after the purge on 6.2: {{ _gone62_absent.absent_found }}
+
+    - name: Fingerprint every doc, read every attachment and every revision by change vector back (6.2 baseline)
+      ravendb_revisions_fingerprint:
+        <<: *conn1
+        ids: "{{ pd_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+        cv_batch: "{{ pd_cv_batch | int }}"
+      register: _fp
+
+    - name: Keep the baseline
+      ansible.builtin.set_fact:
+        fp_before: "{{ _fp.fingerprints }}"
+
+    # Every doc holds everything it was written with (+1 forced for Disabled): no setting pruned yet.
+    - name: Assert exact revision counts and every revision found by change vector on 6.2
+      ansible.builtin.assert:
+        that:
+          - _wrong | length == 0
+          - _fp.change_vector_failures_count | int == 0
+        fail_msg: >-
+          {{ _wrong | length }} doc(s) with an unexpected count (first 20): {{ _wrong[:20] }};
+          {{ _fp.change_vector_failures_count }} revisions not found by change vector: {{ _fp.change_vector_failures }}
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for k in pd_all_ids if fp_before[k].count != pd_expected[k] -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_before[k].count ~ ' != ' ~ pd_expected[k]) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Save the change vectors of the docs to purge during the cleanup, count their attachments
+      ravendb_revisions_fingerprint:
+        <<: *conn1
+        ids: "{{ pd_deleted_ids }}"
+        verify_attachment_content: true
+        save_change_vectors_to: "{{ pd_cv_dir }}/deleted.txt"
+      register: _to_delete
+
+    - name: Keep what the purge will remove
+      ansible.builtin.set_fact:
+        pd_purged_revisions: "{{ pd_deleted_ids | map('extract', pd_expected) | sum }}"
+        pd_purged_attachments: "{{ _to_delete.attachments_checked }}"
+
+    - name: Tombstones by kind (6.2 baseline)
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pd_node }}", tk_db: "{{ pd_db }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        kinds_before: "{{ tombstone_kinds }}"
+
+    - name: Read /stats (6.2 baseline)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_before
+
+    - name: Baseline summary
+      ansible.builtin.debug:
+        msg:
+          - "version          {{ v_before.json.FullVersion }}"
+          - "docs             {{ stats_before.json.CountOfDocuments }}, revisions {{ stats_before.json.CountOfRevisionDocuments }}, all found by change vector"
+          - "attachments      {{ stats_before.json.CountOfUniqueAttachments }} unique"
+          - "to purge         {{ pd_deleted_ids | length }} docs, {{ pd_purged_revisions }} revisions, {{ pd_purged_attachments }} attachments"
+          - "purged on 6.2    {{ pd_ids.gone62 | length }} docs, {{ _gone62.change_vectors_saved }} revisions"
+          - "tombstones       {{ kinds_before }}"
+          - "{{ _config.msg }}"
+
+    - name: Slow the disk ({{ pd_io_iops }} IOPS, {{ pd_io_mbps }} MB/s) so the cleanup lasts long enough
+      ansible.builtin.include_tasks: ../rkc-common/io_cap.yml
+      vars: { io_node: "{{ pd_node }}", io_iops: "{{ pd_io_iops }}", io_mbps: "{{ pd_io_mbps }}" }
+      when: (pd_io_iops | int) > 0 or (pd_io_mbps | int) > 0
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars:
+    target: "{{ pd_node | default('1a') }}"
+
+
+- name: Operations during the cleanup -- step 2 -- purge, write and restart while the key cleanup runs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read server version (after upgrade)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_after
+      retries: 30
+      delay: 2
+      until: v_after is succeeded
+
+    - name: Assert the version changed
+      ansible.builtin.assert:
+        that: v_after.json.FullVersion != v_before.json.FullVersion
+        fail_msg: "still on {{ v_after.json.FullVersion }} -- the upgrade did not install custom_build"
+
+    # Not `docker cp` into /tmp: systemd mounts a tmpfs on the container's /tmp (see RKC6).
+    - name: Copy the trigger into {{ pd_node }}
+      ansible.builtin.shell: >-
+        docker exec -i {{ pd_node }} sh -c 'cat > /root/rkc15_ops_trigger.sh'
+        < {{ playbook_dir }}/ops_trigger.sh
+        && docker exec {{ pd_node }} test -s /root/rkc15_ops_trigger.sh
+      changed_when: false
+
+    # The server may already be loading the db; the trigger reads the LATEST progress line, so it
+    # still acts at the right moment, or reports MISSED.
+    - name: Arm the trigger
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ pd_node }}"
+          - sh
+          - /root/rkc15_ops_trigger.sh
+          - "{{ pd_db }}"
+          - "{{ log_dir }}"
+          - "{{ pd_trigger_timeout_secs | string }}"
+          - "{{ (pd_groups | selectattr('role', '==', 'filler') | first).prefix }}/"
+          - "{{ pd_ids.inprogress[0] }}"
+          - "{{ pd_ids.behind | join(',') }}"
+          - "{{ pd_ids.ahead | join(',') }}"
+          - "{{ pd_recreate_ids | join(',') }}"
+          - "{{ pd_recreate_revs | string }}"
+          - Purge
+          - "{{ pd_late | dict2items | map(attribute='key') | zip(pd_late | dict2items | map(attribute='value')) | map('join', '|') | join(',') }}"
+      async: "{{ (pd_trigger_timeout_secs | int) + 120 }}"
+      poll: 0
+      register: _ops_trigger_job
+      changed_when: false
+
+    # The trigger restarts RavenDB in the middle: the wait here only counts "is done" lines, so it
+    # carries on across the restart.
+    - name: Wait for the key cleanup (the trigger acts meanwhile)
+      block:
+        - name: Run the key cleanup
+          ansible.builtin.include_tasks: ../rkc-common/run_key_cleanup.yml
+          vars:
+            kc_node: "{{ pd_node }}"
+            kc_db: "{{ pd_db }}"
+            kc_cleaner_during: "off"   # the trigger runs it, after the restart
+      always:
+        - name: Collect the trigger's result
+          ansible.builtin.async_status:
+            jid: "{{ _ops_trigger_job.ansible_job_id }}"
+          register: _ops_trigger
+          until: _ops_trigger.finished
+          retries: 60
+          delay: 5
+
+        - name: Parse it
+          ansible.builtin.set_fact:
+            trig:
+              events: >-
+                {%- set out = {} -%}
+                {%- for l in _ops_trigger.stdout_lines | default([]) if l.split(' ')[0] in ['CASE', 'RESTART', 'RESUME'] -%}
+                {%- set kv = {} -%}
+                {%- for tok in l.split(' ')[1:] if '=' in tok -%}
+                {%- set pair = tok.split('=', 1) -%}
+                {%- set _ = kv.update({pair[0]: pair[1]}) -%}
+                {%- endfor -%}
+                {%- set _ = out.update({kv.name | default(l.split(' ')[0] | lower): kv}) -%}
+                {%- endfor -%}
+                {{ out }}
+              deletes: "{{ _ops_trigger.stdout_lines | default([]) | select('match', '^DEL ') | list }}"
+              puts: "{{ _ops_trigger.stdout_lines | default([]) | select('match', '^PUT ') | list }}"
+              writes: "{{ _ops_trigger.stdout_lines | default([]) | select('match', '^WRITE ') | list }}"
+              cleaner: "{{ _ops_trigger.stdout_lines | default([]) | select('match', '^CLEANER ') | first | default('') }}"
+
+        - name: What the trigger did
+          ansible.builtin.debug:
+            msg: "{{ _ops_trigger.stdout_lines | default(['(no output)']) }}"
+
+    - name: Keep the tombstone cleaner's run
+      ansible.builtin.set_fact:
+        early:
+          strict: "{{ 'done_after=0' in trig.cleaner }}"
+          deleted: "{{ (trig.cleaner | regex_search('result=(.*)$', '\\1') | first | default('{}') | from_json).Value | default(0) }}"
+
+    - name: Assert both moments were hit (otherwise the case was not tested)
+      ansible.builtin.assert:
+        that:
+          - (trig.events.moment1 | default({})).outcome | default('') == 'HIT'
+          - (trig.events.moment2 | default({})).outcome | default('') == 'HIT'
+        fail_msg: >-
+          NOT TESTED -- the trigger did not act at both moments: {{ trig.events }}.  MISSED = the cleanup was
+          already past: lower pd_io_iops / pd_io_mbps (slower) or a bigger filler / in-progress doc;
+          TIMEOUT = no progress line in {{ pd_trigger_timeout_secs }}s.
+
+    - name: Assert every delete answered 204 and every write 201
+      ansible.builtin.assert:
+        that:
+          - trig.deletes | length == pd_deleted_ids | length
+          - trig.deletes | reject('search', ' http=204$') | list | length == 0
+          - trig.puts | length == (pd_recreate_ids | length) * (pd_recreate_revs | int)
+          - trig.writes | length == pd_late | length
+          - (trig.puts + trig.writes) | reject('search', ' http=201$') | list | length == 0
+        fail_msg: >-
+          purges during the cleanup: {{ trig.deletes | reject('search', ' http=204$') | list }} (of {{ trig.deletes | length }});
+          writes: {{ (trig.puts + trig.writes) | reject('search', ' http=201$') | list }} (of {{ (trig.puts + trig.writes) | length }})
+
+    # Restarted right after the doc it was on was purged, the cleanup must continue from there: its
+    # first line of the new process names that doc's place or later -- or it is already done / on tombstones.
+    - name: Assert RavenDB came back and the cleanup continued instead of starting over
+      ansible.builtin.assert:
+        that:
+          - (trig.events.restart | default({})).loaded | default('') == '200'
+          - _resume.outcome | default('') in ['FIRST_LINE', 'DONE']
+          - _resume.outcome == 'DONE' or _resume.step == 'RevisionsTombstones' or (_resume.doc | default('')) >= pd_ids.inprogress[0]
+        fail_msg: >-
+          restart: {{ trig.events.restart | default('no RESTART line') }}; the cleanup's first line after it:
+          {{ _resume }} -- a document before {{ pd_ids.inprogress[0] }} (where it was) means it STARTED OVER.
+      vars:
+        _resume: "{{ trig.events.resume | default({}) }}"
+
+
+- name: Operations during the cleanup -- step 3 -- verify after the key cleanup, then write every setting doc
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  vars:
+    _conn: &conn3
+      ravendb_domain: "{{ ravendb_domain }}"
+      client_cert: "{{ cert_dir }}/client.pem"
+      ca_cert: "{{ cert_ca_crt }}"
+      target: "{{ pd_node }}"
+      db_name: "{{ pd_db }}"
+  tasks:
+    - name: Fingerprint every doc, read every attachment and every revision by change vector back
+      ravendb_revisions_fingerprint:
+        <<: *conn3
+        ids: "{{ pd_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+        cv_batch: "{{ pd_cv_batch | int }}"
+      register: _fp_after
+
+    - name: Keep the fingerprints after the cleanup
+      ansible.builtin.set_fact:
+        fp_after: "{{ _fp_after.fingerprints }}"
+
+    - name: Assert untouched docs unchanged, purged docs empty, written-again docs new, late docs not pruned
+      ansible.builtin.assert:
+        that:
+          - _changed | length == 0
+          - _not_gone | length == 0
+          - _recreated_wrong | length == 0
+          - _late_wrong | length == 0
+          - _fp_after.change_vector_failures_count | int == 0
+        fail_msg: >-
+          untouched docs changed: {{ _changed[:20] }};
+          purged docs still with revisions: {{ _not_gone[:20] }};
+          written-again docs (expected {{ pd_recreate_revs }} revisions): {{ _recreated_wrong }};
+          late docs, written before the cleanup reached them (expected count): {{ _late_wrong[:20] }};
+          listed revisions not found by change vector: {{ _fp_after.change_vector_failures_count }} {{ _fp_after.change_vector_failures }}
+      vars:
+        _changed: >-
+          {%- set out = [] -%}
+          {%- for k in pd_untouched_ids if fp_after[k] != fp_before[k] -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_before[k].count ~ ' -> ' ~ fp_after[k].count) -%}
+          {%- endfor -%}
+          {{ out }}
+        _not_gone: >-
+          {%- set out = [] -%}
+          {%- for k in pd_gone_ids if fp_after[k].count != 0 -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_after[k].count) -%}
+          {%- endfor -%}
+          {{ out }}
+        _recreated_wrong: >-
+          {%- set out = [] -%}
+          {%- for k in pd_recreate_ids if fp_after[k].count != pd_recreate_revs | int -%}
+          {%- set _ = out.append(k ~ ': ' ~ fp_after[k].count) -%}
+          {%- endfor -%}
+          {{ out }}
+        _late_wrong: >-
+          {%- set out = [] -%}
+          {%- for k, coll in pd_late.items() if fp_after[k].count != pd_by_name[coll].expect_during -%}
+          {%- set _ = out.append(coll ~ ' ' ~ k ~ ': ' ~ fp_after[k].count ~ ' != ' ~ pd_by_name[coll].expect_during) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Look up every revision of the purged docs by its old change vector
+      ravendb_revisions_fingerprint:
+        <<: *conn3
+        ids: []
+        cv_batch: "{{ pd_cv_batch | int }}"
+        absent_change_vectors_from: ["{{ pd_cv_dir }}/gone62.txt", "{{ pd_cv_dir }}/deleted.txt"]
+      register: _absent
+
+    - name: Assert none of them is still there
+      ansible.builtin.assert:
+        that: _absent.absent_found_count | int == 0
+        fail_msg: >-
+          {{ _absent.absent_found_count }} of {{ _absent.absent_checked }} purged revisions are still there,
+          found by their change vector (first 50): {{ _absent.absent_found }}
+
+    - name: Read /stats (after the key cleanup)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_after
+
+    - name: Assert docs, revisions and attachments changed by exactly what was purged and written
+      ansible.builtin.assert:
+        that:
+          - stats_after.json.CountOfDocuments | int == _docs | int
+          - stats_after.json.CountOfRevisionDocuments | int == _revs | int
+          - stats_after.json.CountOfUniqueAttachments | int == _atts | int
+        fail_msg: >-
+          docs {{ stats_after.json.CountOfDocuments }} (expected {{ _docs }}),
+          revisions {{ stats_after.json.CountOfRevisionDocuments }} (expected {{ _revs }}),
+          unique attachments {{ stats_after.json.CountOfUniqueAttachments }} (expected {{ _atts }} --
+          more = attachments of purged revisions left behind)
+      vars:
+        _docs: "{{ stats_before.json.CountOfDocuments - pd_deleted_ids | length + pd_recreate_ids | length }}"
+        _revs: >-
+          {{ stats_before.json.CountOfRevisionDocuments - pd_purged_revisions | int
+             + (pd_recreate_ids | length) * (pd_recreate_revs | int) + pd_late_growth | int }}
+        _atts: "{{ stats_before.json.CountOfUniqueAttachments - pd_purged_attachments | int }}"
+
+    - name: Tombstones by kind after the key cleanup
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pd_node }}", tk_db: "{{ pd_db }}" }
+
+    # One revision tombstone per purged revision; the late writes pruned nothing, so they added none.
+    # The tombstone cleaner ran (in the trigger) before the key cleanup was done: it must have kept them.
+    - name: Assert one revision tombstone per purged revision, none deleted by the tombstone cleaner mid-cleanup
+      ansible.builtin.assert:
+        that: tombstone_kinds.revisions | int == (kinds_before.revisions | int) + (pd_purged_revisions | int)
+        fail_msg: >-
+          revision tombstones {{ kinds_before.revisions }} before + {{ pd_purged_revisions }} purged =
+          {{ (kinds_before.revisions | int) + (pd_purged_revisions | int) }} expected, {{ tombstone_kinds.revisions }} now.
+          The tombstone cleaner ran during the cleanup and deleted {{ early.deleted }} in all.  By kind: {{ tombstone_kinds }}
+      when: early.strict | bool
+
+    - name: Report the tombstone count (the cleaner ran after the key cleanup was done, so it may have deleted them)
+      ansible.builtin.debug:
+        msg: "revision tombstones {{ kinds_before.revisions }} before, {{ pd_purged_revisions }} purged, {{ tombstone_kinds.revisions }} now (not checked: {{ trig.cleaner }})"
+      when: not (early.strict | bool)
+
+    - name: No orphan revisions
+      ravendb_diagnostic:
+        kind: orphan_revisions
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        db_name: "{{ pd_db }}"
+        nodes: ["{{ pd_node }}"]
+        assert_mode: true
+      register: _orphans
+
+    # ----- pruning catches up: one write per setting doc ------------------------------------------------
+    - name: Write once more to every early and late doc of the setting collections
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/docs?id={{ item.key | urlencode }}"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          v: after-cleanup
+          "@metadata": { "@collection": "{{ item.value }}" }
+        status_code: [201]
+      loop: "{{ (pd_early | combine(pd_late)) | dict2items }}"
+      loop_control: { label: "{{ item.key }}" }
+
+    - name: Fingerprint every doc, every revision by change vector (after the writes)
+      ravendb_revisions_fingerprint:
+        <<: *conn3
+        ids: "{{ pd_all_ids }}"
+        verify_change_vectors: true
+        cv_batch: "{{ pd_cv_batch | int }}"
+      register: _fp_written
+
+    - name: Keep the counts
+      ansible.builtin.set_fact:
+        fp_final: "{{ _fp_written.fingerprints }}"
+        pd_count_wrong: >-
+          {%- set out = [] -%}
+          {%- for k, coll in pd_early.items() if _fp_written.fingerprints[k].count != pd_by_name[coll].expect_after_early -%}
+          {%- set _ = out.append(coll ~ ' early ' ~ k ~ ': ' ~ _fp_written.fingerprints[k].count ~ ' != ' ~ pd_by_name[coll].expect_after_early) -%}
+          {%- endfor -%}
+          {%- for k, coll in pd_late.items() if _fp_written.fingerprints[k].count != pd_by_name[coll].expect_after_late -%}
+          {%- set _ = out.append(coll ~ ' late ' ~ k ~ ': ' ~ _fp_written.fingerprints[k].count ~ ' != ' ~ pd_by_name[coll].expect_after_late) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Counts per collection after the write
+      ansible.builtin.debug:
+        msg: >-
+          {%- set out = [] -%}
+          {%- for c in pd_collections -%}
+          {%- set e = pd_early | dict2items | selectattr('value', '==', c.name) | map(attribute='key') | map('extract', fp_final) | map(attribute='count') | unique | list -%}
+          {%- set l = pd_late | dict2items | selectattr('value', '==', c.name) | map(attribute='key') | map('extract', fp_final) | map(attribute='count') | unique | list -%}
+          {%- set _ = out.append('%-9s early %s (expected %d)   late %s (expected %d)' | format(c.name, e, c.expect_after_early, l, c.expect_after_late)) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Assert every collection's setting gave exactly the expected count
+      ansible.builtin.assert:
+        that:
+          - pd_count_wrong | length == 0
+          - _fp_written.change_vector_failures_count | int == 0
+        fail_msg: >-
+          {{ pd_count_wrong | length }} doc(s) with the wrong count after the write (first 20): {{ pd_count_wrong[:20] }};
+          {{ _fp_written.change_vector_failures_count }} not found by change vector: {{ _fp_written.change_vector_failures }}
+
+    # The key cleanup is done: the tombstone cleaner may now delete every tombstone.
+    - name: Run the tombstone cleaner by hand
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _cleaner
+
+    - name: Tombstones by kind after the tombstone cleaner
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pd_node }}", tk_db: "{{ pd_db }}" }
+
+    - name: Assert the tombstone cleaner deleted every tombstone
+      ansible.builtin.assert:
+        that: tombstone_kinds.total | int == 0
+        fail_msg: "the tombstone cleaner deleted {{ _cleaner.json.Value }}; left by kind: {{ tombstone_kinds }}"
+
+    - name: Count key-cleanup log lines before the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ pd_node }}" }
+
+    - name: Keep the count from before the restart
+      ansible.builtin.set_fact:
+        lines_before_restart: "{{ cleanup_line_count }}"
+
+    - name: Post-key-cleanup summary
+      ansible.builtin.debug:
+        msg:
+          - "version          {{ v_before.json.FullVersion }} -> {{ v_after.json.FullVersion }}"
+          - "moment 1         on {{ trig.events.moment1.doc }}: purged {{ pd_ids.behind | length + pd_ids.ahead | length }}, wrote {{ pd_recreate_ids | length }} again, wrote {{ pd_late | length }} late docs"
+          - "moment 2         on {{ trig.events.moment2.doc }}: purged it, restarted; the cleanup went on at {{ trig.events.resume.doc | default('') or trig.events.resume.outcome }}"
+          - "purged docs      no revisions left; {{ _absent.absent_checked }} old change vectors all gone"
+          - "docs             {{ stats_before.json.CountOfDocuments }} -> {{ stats_after.json.CountOfDocuments }}, revisions {{ stats_before.json.CountOfRevisionDocuments }} -> {{ stats_after.json.CountOfRevisionDocuments }}, unique attachments {{ stats_before.json.CountOfUniqueAttachments }} -> {{ stats_after.json.CountOfUniqueAttachments }}"
+          - "{{ _orphans.msg }}"
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/restart_ravendb.yml
+  vars:
+    target: "{{ pd_node | default('1a') }}"
+
+
+- name: Operations during the cleanup -- step 4 -- after another restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Load {{ pd_db }} again
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pd_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _reload
+      retries: 30
+      delay: 2
+      until: _reload is succeeded
+
+    - name: Watch the log for {{ rerun_quiet_secs }}s
+      ansible.builtin.pause:
+        seconds: "{{ rerun_quiet_secs | int }}"
+
+    - name: Count key-cleanup log lines after the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ pd_node }}" }
+
+    - name: Assert no new key-cleanup lines
+      ansible.builtin.assert:
+        that: cleanup_line_count | int == lines_before_restart | int
+        fail_msg: "key cleanup ran again after restart: {{ lines_before_restart }} -> {{ cleanup_line_count }} cleanup log lines"
+
+    - name: Fingerprint again, every revision by change vector, and the purged ones gone
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pd_node }}"
+        db_name: "{{ pd_db }}"
+        ids: "{{ pd_all_ids }}"
+        verify_change_vectors: true
+        cv_batch: "{{ pd_cv_batch | int }}"
+        absent_change_vectors_from: ["{{ pd_cv_dir }}/gone62.txt", "{{ pd_cv_dir }}/deleted.txt"]
+      register: _fp_restart
+
+    - name: Assert nothing changed and nothing purged came back
+      ansible.builtin.assert:
+        that:
+          - _fp_restart.fingerprints == fp_final
+          - _fp_restart.change_vector_failures_count | int == 0
+          - _fp_restart.absent_found_count | int == 0
+        fail_msg: >-
+          after restart: fingerprints {{ 'unchanged' if _fp_restart.fingerprints == fp_final else 'CHANGED' }};
+          {{ _fp_restart.change_vector_failures_count }} revisions not found by change vector;
+          {{ _fp_restart.absent_found_count }} purged revisions back (first 50): {{ _fp_restart.absent_found }}
+
+    - name: "RESULT: operations while the key cleanup runs -- PASSED"
+      ansible.builtin.debug:
+        msg:
+          - "PASSED: operations during the key cleanup, {{ v_before.json.FullVersion }} -> {{ v_after.json.FullVersion }}"
+          - "OK  purged while the cleanup was on {{ trig.events.moment1.doc }}: {{ pd_ids.behind | length }} docs it had moved, {{ pd_ids.ahead | length }} it had not reached ({{ pd_recreate_ids | length }} written again); and {{ pd_ids.inprogress[0] }} while it was on it -- every purge 204"
+          - "OK  purged docs have no revisions left, by id or by any of their {{ _absent.absent_checked }} old change vectors; written-again docs hold only their {{ pd_recreate_revs }} new revisions"
+          - "OK  {{ pd_late | length }} docs written before the cleanup reached them lost nothing, in every setting collection; after it, one write gave exactly each setting's count"
+          - "OK  restarted right after the doc it was on was purged, the cleanup continued (at {{ trig.events.resume.doc | default('') or trig.events.resume.outcome }}) instead of starting over"
+          - "OK  untouched docs unchanged; docs, revisions and unique attachments changed by exactly what was purged and written; no orphan revisions"
+          - "{{ 'OK  one revision tombstone per purged revision, none deleted by the tombstone cleaner during the cleanup' if early.strict | bool else 'SKIPPED  the tombstone count (the key cleanup was done before the tombstone cleaner ran)' }}"
+          - "OK  the tombstone cleaner deleted every tombstone afterwards; the key cleanup did not run again after another restart"

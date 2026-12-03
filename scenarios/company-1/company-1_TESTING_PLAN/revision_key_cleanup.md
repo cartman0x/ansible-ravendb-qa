@@ -25,7 +25,10 @@ RKC4 is the exception: it reproduces the bug itself.
 | `RKC7` | Dataset 1: a few documents with **millions of revisions each** (laptop: 4 x 2.5M + one doc 1M over a keep-1000 limit; `-e d1_profile=kaiju`: 10 x 10M + 5M). Writes and enforce on the over-limit doc while the cleanup has not reached it must not prune it; enforce after the cleanup brings it to exactly its limit. Reports the cleanup's timeline per document, CPU / memory / disk I/O, and the latency of user writes to the same database. | 1 node | hours on a laptop (estimate) |
 | `RKC8` | **Rolling upgrade under load**: a 3-node 6.2 cluster (4M revisions, replicated) is upgraded one node at a time while a writer keeps updating 2000 of the documents the cleanup walks, on each document's home node. Every node must end with the same revisions: untouched documents as on 6.2, written ones with exactly the seeded + accepted writes. Also: no HTTP 500, no conflicts, no orphans, tombstones unchanged; and a check that the overlap really happened. | 1x3 | ~1 h (estimate) |
 | `RKC9` | **Disk full in the middle of the cleanup**: the database sits on its own small filesystem (a loop-mounted ext4 image inside the container), which is filled once the cleanup is running. The server must stay up; after the space is freed and the server restarted, the cleanup must finish with every revision, attachment and tombstone intact. Reports how the database and a user write answered while the disk was full. | 1 node | ~20-30 min (estimate) |
-| `RKC10` | **Databases bigger than memory**: RKC5 (3 databases cleaning up at once, CPU / memory / disk / write latency) at 4x the size, ~24 GB of data, in a container capped at 8 GB (`RKC10_MEMORY`), **on a disk capped like a cloud volume: 1500 IOPS, 100 MB/s** (applied right before the upgrade, so the 6.2 seed runs at full speed). The cleanup has to read from a slow disk, as it does on customer cloud servers whose database is bigger than RAM. It also times user writes to one of the databases **while it is being cleaned**, not only to the bystander. Every other test runs with the data in memory. | 1 node | unknown (hours?) |
+| `RKC10` | **Databases bigger than memory**: RKC5 (3 databases cleaning up at once, CPU / memory / disk / write latency) at 2x the size, ~12 GB of data, in a container capped at 8 GB (`RKC10_MEMORY`), **on a disk capped like a cloud volume (AWS gp3 baseline): 3000 IOPS, 125 MB/s** (applied right before the upgrade, so the 6.2 seed runs at full speed). The cleanup has to read from a slow disk, as it does on customer cloud servers whose database is bigger than RAM. It also times user writes to one of the databases **while it is being cleaned**, not only to the bystander. Before the upgrade it measures a **15-minute baseline on 6.2** (same disk cap, same write probes, no cleanup), so the cleanup window's write latency and disk use can be compared with it. Every other test runs with the data in memory. | 1 node | ~5 h on kaiju (estimate; the earlier 24 GB / 1500 IOPS did not finish in 12 h) |
+| `RKC12` | **Restore a 6.2 snapshot on the new build**: a snapshot backup taken on 6.2 (RKC2-like data: attachments, ~200k revision tombstones, docs over their limit) is restored on the build under test. The key cleanup must start for the restored database. It is skipped if the restored database record already says "hashed". Also checks: **every revision read by change vector** (through the key the cleanup moves), revision tombstones kept when the tombstone cleaner runs right after the restore, no re-run after a restart, and pruning on the next write. | 1 node | ~15-20 min (estimate) |
+| `RKC14` | **A database created on 5.4**: created and written on 5.4 (revisions, attachments, ~50k revision tombstones in the 5.4 format, deleted documents whose revisions remain), upgraded to 6.2 and written again (the same documents get 6.2 revisions; Pruned gets 6.2-format tombstones too), then upgraded to the build under test. Every revision is read by change vector; the 5.4 tombstones, which the cleanup skips, must be kept while it runs and deleted by the tombstone cleaner afterwards. 5.4 version: `RKC14_V54` (default 5.4.214). | 1 node | ~20-30 min (estimate) |
+| `RKC15` | **Operations while the key cleanup runs**: purge-on-delete, writes to collections with different revisions settings, and a restart, all in one cleanup. A script inside the container follows the cleanup's progress line and acts at two moments: on the filler it purges documents the cleanup already moved and ones it hasn't reached (some written again right away), and writes documents it hasn't reached (nothing may be pruned yet); on the big in-progress document it purges that document and restarts RavenDB (the cleanup must continue, not start over). The disk is capped (as in RKC10) so the cleanup lasts long enough. Checks: every purge 204 and write 201, no purged revision left by id or by any old change vector, attachments and revision tombstones exact, no orphans, and after the cleanup each collection's setting gives exactly its count. A missed moment fails as NOT TESTED. | 1 node | ~45 min (estimate) |
 
 
 ## Running a test
@@ -105,6 +108,129 @@ RKC4 reports the missing certificate and registers it again as a workaround. Thi
 - `/stats` only gives the total, so the tests count each kind from the storage tables (`rkc-common/tombstone_kinds.yml`, reading `Revisions.Tombstones`, `Attachments.Tombstones` and `Collection.Tombstones.*`).
 - **First full run on kaiju (2026-11-17):** RKC2 failed on the old check, which required the cleaner to delete nothing. The cleaner deleted 112,635 tombstones. That is exactly the total (212,625) minus the revision-tombstone floor (99,990), so it most likely deleted only non-revision tombstones. The check has been corrected; rerun RKC2 to confirm.
 
+## RKC12 -- restoring a 6.2 snapshot
+
+A customer can take a **snapshot backup** on 6.2 and restore it on the new build. The restored
+database holds the same 6.2 keys as an upgraded one, so the key cleanup must run on it.
+
+**Why it can break:** the server skips the cleanup if the storage **or the database record** says
+the revisions already have the new keys (`RevisionsKeyCleaner.cs:655`, `DocumentDatabase.cs:525`).
+A restore writes the record itself (`AbstractRestoreBackupTask.cs:639`). If that record says "new
+keys", the 6.2 keys are never moved, and the server stops looking for them.
+
+1. **On 6.2: write the data and take a snapshot.**
+   RKC2's data (revisions with attachments, ~200k revision tombstones, documents over their limit).
+   Record every revision, reading each one back **by its change vector**. Take a snapshot, then
+   delete the database.
+   - Expected: every revision found by its change vector.
+2. **Upgrade and restore the snapshot.**
+   Right after the restore, run the tombstone cleaner. Print the restored record's supported
+   features.
+   - Expected: the cleanup starts within 2 minutes. Every revision is as on 6.2 and found by its
+     change vector. No revision tombstone is deleted while the cleanup is running.
+3. **After the cleanup.**
+   - Expected: everything as on 6.2; the tombstone cleaner can now delete every tombstone.
+4. **Restart, and write once more to the documents with a limit.**
+   - Expected: the cleanup doesn't run again; each document drops back to exactly its limit.
+
+**Why "by change vector":** listing a document's revisions (`/revisions?id=`) goes through a
+per-document index, so it can still list a revision whose key the server no longer finds. Reading
+by change vector goes through the key itself.
+
+## RKC14 -- a database created on 5.4
+
+Every other test creates its database on 6.2. Many customer databases are older. Data written
+before 6.0 is stored differently: revision tombstones from 5.4 have no document id in them, and the
+cleanup skips them (`RevisionsKeyCleaner.cs:481`).
+
+```bash
+scenarios/company-1/RKC14/run.sh 6.2.20 builds/raven-prNNN.deb
+RKC14_V54=5.4.210 scenarios/company-1/RKC14/run.sh 6.2.20 builds/raven-prNNN.deb   # another 5.4
+```
+
+The default 5.4 is **5.4.214**, the newest built for the lab's Ubuntu 22.04. `run.sh` runs
+`seed54.yml` on 5.4, upgrades to 6.2, then runs `rkc14.yml`. The 5.4 results are passed between the
+two in `/tmp/rkc14-from54.json`.
+
+1. **On 5.4: write.** Revisions with attachments, ~50k revision tombstones in the 5.4 format, and
+   10 documents deleted so only their revisions remain.
+2. **Upgrade to 6.2 and write more** to the same documents, so each holds revisions from both
+   versions, and the tombstones come in both formats.
+   - Expected: 6.2 shows the 5.4 data unchanged. If not, the test says it is **not the build under
+     test**: 6.2's own upgrade is at fault.
+3. **Upgrade to the build under test.** Run the tombstone cleaner while the key cleanup runs.
+   - Expected: every revision unchanged and found by change vector; every revision tombstone, from
+     5.4 and from 6.2, survives the tombstone cleaner.
+4. **After the cleanup: run the tombstone cleaner again, restart, write.**
+   - Expected: **every** tombstone deleted, the 5.4 ones too (if they stay, they stay forever). The
+     cleanup doesn't run again, and the documents drop back to their limit on the next write.
+
+## RKC15 -- operations while the key cleanup runs
+
+One cleanup, three kinds of trouble at once:
+
+- **Purge-on-delete:** deleting a document also deletes all its revisions, at once. That is the
+  only revision deletion that **doesn't wait for the cleanup** (`RevisionsStorage.cs:606-607`), so
+  it must find each revision under the old key, the new key, or halfway. A revision found under
+  neither makes the delete read an empty row (`RevisionsStorage.cs:952-957`), in the same function
+  the 7.2.7 bug failed in (RKC4).
+- **Other kinds of pruning** (keep N, a cap per write, an age, keep + age, disabled) must **wait**
+  until the cleanup has passed the document, then catch up. RKC2 and RKC7 check only "keep N".
+- **A restart** right after the document the cleanup is working on was purged: the cleanup must
+  continue from where it was, past a document that no longer exists, and not start over.
+
+The cleanup walks documents in id order, and its progress line names the document it is on. The
+test's ids sort into groups, and `ops_trigger.sh`, inside the container, acts at two moments. The
+disk is slowed (`rkc-common/io_cap.yml`, as in RKC10) so the cleanup lasts long enough.
+
+| Group (walk order) | ids | What happens to it |
+|---|---|---|
+| Gone on 6.2 | `rkc15/0-gone62/` | purged on 6.2, before the upgrade |
+| Behind | `rkc15/1-behind/` | purged at moment 1: the cleanup already moved them |
+| Early | `rkc15/1-early/<collection>/` | written once **after** the cleanup |
+| Filler | `rkc15/2-filler/` | 20 × 50,000 revisions, never touched: keeps the cleanup busy |
+| In progress | `rkc15/3-inprogress/0` | 200,000 revisions; at moment 2, purged **while** the cleanup is on it, then RavenDB restarts |
+| Ahead | `rkc15/4-ahead/` | purged at moment 1, before the cleanup reaches them; 5 written again right away |
+| Late | `rkc15/4-late/<collection>/` | written once at moment 1 (not reached yet), and once more after the cleanup |
+| Keep | `rkc15/5-keep/` | never touched (control) |
+
+The collections with their own setting, and the revision count each document should have:
+
+| Collection | Setting | On 6.2 | After the write at moment 1 (late) | After the write after the cleanup |
+|---|---|---|---|---|
+| Plain | the Default: keep 5 | 20 | 21 | 5 |
+| Keep10 | keep 10 | 20 | 21 | 10 |
+| Capped | keep 3, delete at most 10 per write | 50 | 51 | 41 (early) / 42 (late) |
+| AgeShort | no count limit; delete anything older than 1 s | 20 | 21 | 1 |
+| AgeGuard | keep 3, but nothing younger than 30 days | 20 | 21 | 21 (early) / 22 (late) |
+| Disabled | revisions off; one revision **forced** on 6.2 | 21 | 21 | 21 |
+
+1. **On 6.2: write everything with no limit, then give each collection its setting.** A new
+   setting deletes nothing until the next write. Purge the "gone on 6.2" documents. Record every
+   revision, and save the change vectors of every document that will be purged (~220k).
+   - Expected: every document has its "On 6.2" count; every revision found by change vector.
+2. **Upgrade; the script acts at two moments.**
+   - Moment 1, the cleanup on the filler: purge Behind and Ahead, write 5 Ahead ids again, write
+     every Late document once.
+   - Moment 2, the cleanup on the in-progress document: purge it, restart RavenDB, run the
+     tombstone cleaner.
+   - Expected: every purge returns 204, every write 201. After the restart, the cleanup's first
+     line names the in-progress document's place or later (it continued, not started over). A
+     missed moment fails as **NOT TESTED** (use lower `pd_io_iops` / `pd_io_mbps` = slower).
+3. **After the cleanup, compare with 6.2; then write every Early and Late document once.**
+   - Expected: purged documents have no revisions, by id or by any old change vector. Written-again
+     documents have only their 3 new revisions. Late documents lost nothing at moment 1. Untouched
+     documents unchanged. Documents, revisions and unique attachments changed by exactly what was
+     purged and written. One revision tombstone per purged revision, none deleted by the tombstone
+     cleaner while the cleanup ran. No orphan revisions. After the write, each document has its
+     collection's "after the cleanup" count.
+4. **Run the tombstone cleaner, restart again.**
+   - Expected: every tombstone deleted; the cleanup doesn't run again; nothing changes; nothing
+     purged comes back.
+
+The setting counts are worked out from the code, not yet from a run. If AgeGuard or Disabled fail,
+check the expectation (in `RKC15/vars.yml`) first.
+
 ## Where the dataset comes from (`-e dataset_source=...`)
 
 These options apply to RKC2 and RKC3. **S3 is optional.** The default (`seed`) writes the dataset on the machine and needs no AWS keys; only `build` and `restore` use S3.
@@ -123,11 +249,12 @@ These options apply to RKC2 and RKC3. **S3 is optional.** The default (`seed`) w
 ## Layout
 
 ```
-RKC1/ ... RKC9/            one test each:
+RKC1/ ... RKC15/           one test each (no RKC13 -- dropped: per the dev, two change vectors differing only in the tag never happen):
     run.sh                  start here: builds the lab, then runs rkcN.yml
     rkcN.yml                the test steps (its header says what it checks and why)
     vars.yml                the test's settings; any of them can be changed with -e
-    *.yml, *.sh             files only this test uses (RKC4 writes, RKC6 restart / RKC9 fill triggers, ...)
+    *.yml, *.sh             files only this test uses (RKC4 writes, RKC6 restart / RKC9 fill /
+                            RKC15 operations trigger, RKC14 seed54.yml, ...)
 run_all.sh                  runs several tests one after another, with a summary
 rkc-common/                 shared by the RKC tests
     vars.yml                cleanup log patterns, timeouts, early stop, S3 settings

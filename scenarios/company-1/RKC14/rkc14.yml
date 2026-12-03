@@ -1,0 +1,510 @@
+##################################################################################################
+# scenarios/company-1/RKC14/rkc14.yml -- a database CREATED ON 5.4, upgraded to 6.2, then to the
+# build under test.  ONE node, Docker mode only.
+# Part 2 of RKC14: run.sh runs seed54.yml on 5.4 and upgrades the node to 6.2 first.
+#
+# Why: every other RKC test creates its database on 6.2.  A customer's database is often older.
+# Data written before 6.0 differs: revision tombstones from 5.4 have no document id in them, and
+# the key cleanup skips them (RevisionsKeyCleaner.cs:481, "a pre-6.0 tombstone without a document
+# id"); a change vector the new key can't parse stops the cleanup (RevisionsStorage.Hashing.cs:72).
+# Here every Att and Pruned document holds revisions written on 5.4 AND on 6.2, Pruned has
+# tombstones in both formats, and some documents were deleted on 5.4 (revisions bin).
+#
+# What fails:
+#   - the cleanup stops with an error, or never finishes;
+#   - a revision or attachment changed or is no longer found by its change vector;
+#   - revision tombstones deleted while the cleanup runs, or NOT deleted after it (the 5.4 ones);
+#   - pruning on the next write does not bring a doc back to its keep.
+#
+# RUN: use run.sh (it builds the 5.4 lab, runs seed54.yml, upgrades to 6.2, then runs this).
+##################################################################################################
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Created on 5.4 -- pre -- validate inputs and show plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - custom_build is defined
+          - custom_build is match('^https?://') or custom_build is file
+          - "'download' in ansible_skip_tags"
+          - target_mode | default('docker') == 'docker'
+          - pc_handoff_file is file
+        fail_msg: >-
+          Required: -e custom_build=<path or URL to the v_new .deb> AND --skip-tags download, Docker mode,
+          and {{ pc_handoff_file }} from seed54.yml (run.sh runs it on 5.4 first).
+
+    - name: Read what seed54.yml recorded on 5.4
+      ansible.builtin.set_fact:
+        from54: "{{ lookup('file', pc_handoff_file) | from_json }}"
+
+    - name: Set the node URL and the ids
+      ansible.builtin.set_fact:
+        base_url: "https://{{ pc_node }}.{{ ravendb_domain }}:443"
+        repo_root: "{{ playbook_dir }}/../../.."
+        pc_all_ids: >-
+          {%- set out = from54.ids | list -%}
+          {%- for s in pc_shapes_62 -%}{%- for n in range(s.docs | int) -%}
+          {%- set id = s.prefix ~ '/' ~ n -%}
+          {%- if id not in out -%}{%- set _ = out.append(id) -%}{%- endif -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+        # Docs written on BOTH versions; the next-write step uses the Pruned ones.
+        pc_pruned_ids: >-
+          {%- set out = [] -%}
+          {%- for s in pc_shapes_54 if s.collection == 'Pruned' -%}{%- for n in range(s.docs | int) -%}
+          {%- set _ = out.append(s.prefix ~ '/' ~ n) -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+
+    - name: Show plan
+      ansible.builtin.debug:
+        msg: >-
+          Plan -- a database created on {{ from54.version }}, through 6.2, to the build under test:
+          node={{ pc_node }}  db={{ pc_db }}  docs={{ pc_all_ids | length }}
+          (from 5.4: {{ from54.ids | length }}, revision tombstones from 5.4: {{ from54.kinds.revisions }})
+          v_new={{ custom_build }}
+
+
+- name: Created on 5.4 -- step 1 -- on 6.2, check the 5.4 data, write more, record the baseline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read server version
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_before
+
+    - name: Assert the node is on 6.2
+      ansible.builtin.assert:
+        that: v_before.json.FullVersion is match('^6\.2\.')
+        fail_msg: "Expected a 6.2 node, got {{ v_before.json.FullVersion }} -- run.sh upgrades 5.4 to 6.2 before this"
+
+    # The first load on 6.2 converts the 5.4 storage (schema upgrade): the db is offline until then.
+    - name: Load {{ pc_db }} on 6.2 (first load converts the 5.4 storage)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _load62
+      retries: 120
+      delay: 5
+      until: _load62 is succeeded
+
+    - name: Fingerprint the 5.4 docs and read every attachment back (6.2, before writing)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ from54.ids }}"
+        verify_attachment_content: true
+      register: _fp62_first
+
+    # Not the build under test: if this fails, 6.2's own upgrade of 5.4 data is at fault.
+    - name: Assert 6.2 shows the 5.4 data unchanged
+      ansible.builtin.assert:
+        that:
+          - _diff | length == 0
+          - _fp62_first.attachments_checked | int == from54.attachments_checked | int
+        fail_msg: >-
+          NOT THE BUILD UNDER TEST -- the 5.4 -> 6.2 upgrade already changed data: {{ _diff | length }} doc(s)
+          differ (first 20, 5.4 -> 6.2): {{ _diff[:20] }}; attachments read back {{ from54.attachments_checked }}
+          -> {{ _fp62_first.attachments_checked }}
+      vars:
+        _diff: >-
+          {%- set out = [] -%}
+          {%- for k, v in from54.fingerprints.items() if _fp62_first.fingerprints[k] != v -%}
+          {%- set _ = out.append(k ~ ': ' ~ v.count ~ ' -> ' ~ _fp62_first.fingerprints[k].count) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Tombstones by kind on 6.2, before writing
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        kinds_62_first: "{{ tombstone_kinds }}"
+
+    - name: Write more on 6.2 (to the same docs, and new ones)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ repo_root }}/scripts/revisions_loader.py"
+          - --target={{ pc_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ pc_db }}
+          - --collection={{ item.collection }}
+          - --id-prefix={{ item.prefix }}
+          - --docs={{ item.docs }}
+          - --revs={{ item.revs }}
+          - --threads={{ pc_loader_threads }}
+          - --batch={{ pc_loader_batch }}
+      loop: "{{ pc_shapes_62 }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _seed62
+      changed_when: true
+
+    - name: Loader summary
+      ansible.builtin.debug:
+        msg: "{{ _seed62.results | map(attribute='stdout_lines') | map('last') | list }}"
+
+    - name: Fingerprint every doc, read every attachment and every revision by change vector back (6.2 baseline)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ pc_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+      register: _fp
+
+    - name: Keep the baseline
+      ansible.builtin.set_fact:
+        fp_before: "{{ _fp.fingerprints }}"
+        attachments_checked_before: "{{ _fp.attachments_checked }}"
+        pc_total_revisions: "{{ _fp.total_revisions }}"
+
+    - name: Assert every revision is found by change vector on 6.2
+      ansible.builtin.assert:
+        that:
+          - _fp.change_vectors_checked | int == pc_total_revisions | int
+          - _fp.change_vector_failures_count | int == 0
+        fail_msg: >-
+          on 6.2 already, {{ _fp.change_vector_failures_count }} of {{ _fp.change_vectors_checked }} revisions not
+          found by change vector (first 50): {{ _fp.change_vector_failures }}
+
+    - name: Assert the docs written on both versions grew on 6.2 (Att) or stayed at keep (Pruned)
+      ansible.builtin.assert:
+        that: _wrong | length == 0
+        fail_msg: "{{ _wrong | length }} doc(s) with an unexpected revision count after the 6.2 writes: {{ _wrong[:20] }}"
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for s in pc_shapes_62 if s.prefix in (pc_shapes_54 | map(attribute='prefix') | list) -%}
+          {%- for n in range(s.docs | int) -%}
+          {%- set id = s.prefix ~ '/' ~ n -%}
+          {%- set want = pc_pruned_keep | int if s.collection == 'Pruned' else from54.fingerprints[id].count + s.revs | int -%}
+          {%- if fp_before[id].count != want -%}{%- set _ = out.append(id ~ ': ' ~ fp_before[id].count ~ ' != ' ~ want) -%}{%- endif -%}
+          {%- endfor -%}{%- endfor -%}
+          {{ out }}
+
+    - name: Tombstones by kind (6.2 baseline)
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    - name: Keep them
+      ansible.builtin.set_fact:
+        kinds_before: "{{ tombstone_kinds }}"
+
+    - name: Read /stats (6.2 baseline)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_before
+
+    - name: Assert 6.2 added revision tombstones next to the 5.4 ones
+      ansible.builtin.assert:
+        that: kinds_before.revisions | int > kinds_62_first.revisions | int
+        fail_msg: "revision tombstones {{ kinds_62_first.revisions }} -> {{ kinds_before.revisions }}: the 6.2 writes to Pruned did not prune"
+
+    - name: Baseline summary
+      ansible.builtin.debug:
+        msg:
+          - "versions         {{ from54.version }} -> {{ v_before.json.FullVersion }}"
+          - "5.4 data on 6.2  unchanged ({{ from54.ids | length }} docs, {{ from54.attachments_checked }} attachments read back)"
+          - "docs             {{ stats_before.json.CountOfDocuments }} live, {{ pc_all_ids | length }} with revisions"
+          - "revisions        {{ pc_total_revisions }}, all found by change vector"
+          - "rev. tombstones  {{ from54.kinds.revisions }} on 5.4 -> {{ kinds_62_first.revisions }} on 6.2 before writing -> {{ kinds_before.revisions }} after"
+          - "tombstones       {{ kinds_before }}"
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/upgrade_node.yml
+  vars:
+    target: "{{ pc_node | default('1a') }}"
+
+
+- name: Created on 5.4 -- step 2 -- the key cleanup on the build under test
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Read server version (after upgrade)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: v_after
+
+    - name: Assert the version changed
+      ansible.builtin.assert:
+        that: v_after.json.FullVersion != v_before.json.FullVersion
+        fail_msg: "still on {{ v_after.json.FullVersion }} -- the upgrade did not install custom_build"
+
+    - name: Run the key cleanup (and the tombstone cleaner during it)
+      ansible.builtin.include_tasks: ../rkc-common/run_key_cleanup.yml
+      vars:
+        kc_node: "{{ pc_node }}"
+        kc_db: "{{ pc_db }}"
+        kc_cleaner_during: "{{ pc_cleaner_during }}"
+        kc_revision_tombstones_before: "{{ kinds_before.revisions }}"
+
+
+- name: Created on 5.4 -- step 3 -- verify after the key cleanup, then run the tombstone cleaner
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Fingerprint every doc, read every attachment and every revision by change vector back (after the key cleanup)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ pc_all_ids }}"
+        verify_attachment_content: true
+        verify_change_vectors: true
+      register: _fp_after
+
+    - name: Assert every doc's revisions unchanged
+      ansible.builtin.assert:
+        that: _diff | length == 0
+        fail_msg: "{{ _diff | length }} doc(s) changed (first 20, 6.2 -> now): {{ _diff[:20] }}"
+      vars:
+        _diff: >-
+          {%- set out = [] -%}
+          {%- for k, v in fp_before.items() if _fp_after.fingerprints[k] != v -%}
+          {%- set _ = out.append(k ~ ': ' ~ v.count ~ ' -> ' ~ _fp_after.fingerprints[k].count ~
+                ('' if v.count != _fp_after.fingerprints[k].count else ' (same count, content/attachments differ)')) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Assert every attachment was read back again
+      ansible.builtin.assert:
+        that: _fp_after.attachments_checked | int == attachments_checked_before | int
+        fail_msg: "read back {{ _fp_after.attachments_checked }} attachments, expected {{ attachments_checked_before }}"
+
+    - name: Assert every revision is found by change vector after the key cleanup
+      ansible.builtin.assert:
+        that:
+          - _fp_after.change_vectors_checked | int == pc_total_revisions | int
+          - _fp_after.change_vector_failures_count | int == 0
+        fail_msg: >-
+          {{ _fp_after.change_vector_failures_count }} of {{ _fp_after.change_vectors_checked }} revisions not found
+          by change vector (first 50): {{ _fp_after.change_vector_failures }}
+
+    - name: Read /stats (after the key cleanup)
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats_after
+
+    - name: Assert doc count unchanged
+      ansible.builtin.assert:
+        that: stats_after.json.CountOfDocuments | int == stats_before.json.CountOfDocuments | int
+        fail_msg: "docs {{ stats_before.json.CountOfDocuments }} -> {{ stats_after.json.CountOfDocuments }}"
+
+    - name: Tombstones by kind after the key cleanup
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    # The key cleanup deletes no tombstone; the tombstone cleaner, if run during it, may have deleted
+    # non-revision ones.  Revision tombstones -- 5.4 and 6.2 format -- must all still be there.
+    - name: Assert revision tombstones unchanged; the total down only by what the cleaner deleted during it
+      ansible.builtin.assert:
+        that:
+          - tombstone_kinds.revisions | int == kinds_before.revisions | int
+          - stats_after.json.CountOfTombstones | int == (stats_before.json.CountOfTombstones | int) - (_deleted_during | int)
+          - tombstone_kinds.total | int == stats_after.json.CountOfTombstones | int
+        fail_msg: >-
+          tombstones by kind {{ kinds_before }} -> {{ tombstone_kinds }}; total {{ stats_before.json.CountOfTombstones }}
+          -> {{ stats_after.json.CountOfTombstones }}, the cleaner deleted {{ _deleted_during }} during the key cleanup
+      vars:
+        _deleted_during: "{{ (cleaner_during | default({})).deleted | default(0) }}"
+
+    - name: No orphan revisions
+      ravendb_diagnostic:
+        kind: orphan_revisions
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        db_name: "{{ pc_db }}"
+        nodes: ["{{ pc_node }}"]
+        assert_mode: true
+      register: _orphans
+
+    # The cleanup skips the 5.4 revision tombstones (no document id).  Once it is done, the
+    # tombstone cleaner must still be able to delete them -- all of them.
+    - name: Run the tombstone cleaner by hand
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/admin/tombstones/cleanup"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _cleaner
+
+    - name: Tombstones by kind after the tombstone cleaner
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    - name: Assert the tombstone cleaner deleted every tombstone, the 5.4 ones too
+      ansible.builtin.assert:
+        that: tombstone_kinds.total | int == 0
+        fail_msg: >-
+          the tombstone cleaner deleted {{ _cleaner.json.Value }}; left by kind: {{ tombstone_kinds }}
+          ({{ from54.kinds.revisions }} revision tombstones were written on 5.4)
+
+    - name: Count key-cleanup log lines before the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ pc_node }}" }
+
+    - name: Keep the count from before the restart
+      ansible.builtin.set_fact:
+        lines_before_restart: "{{ cleanup_line_count }}"
+
+    - name: Post-key-cleanup summary
+      ansible.builtin.debug:
+        msg:
+          - "versions         {{ from54.version }} -> {{ v_before.json.FullVersion }} -> {{ v_after.json.FullVersion }}"
+          - "revisions        {{ pc_total_revisions }}: unchanged, all found by change vector"
+          - "tombstones       {{ kinds_before }} -> {{ stats_after.json.CountOfTombstones }} after the key cleanup -> 0 after the tombstone cleaner ({{ _cleaner.json.Value }} deleted)"
+          - "{{ _orphans.msg }}"
+
+
+- ansible.builtin.import_playbook: ../../../toolbox/service/restart_ravendb.yml
+  vars:
+    target: "{{ pc_node | default('1a') }}"
+
+
+- name: Created on 5.4 -- step 4 -- the key cleanup must not run again after restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Load {{ pc_db }} again
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: _reload
+      retries: 30
+      delay: 2
+      until: _reload is succeeded
+
+    - name: Watch the log for {{ rerun_quiet_secs }}s
+      ansible.builtin.pause:
+        seconds: "{{ rerun_quiet_secs | int }}"
+
+    - name: Count key-cleanup log lines after the restart
+      ansible.builtin.include_tasks: ../rkc-common/count_cleanup_lines.yml
+      vars: { cleanup_node: "{{ pc_node }}" }
+
+    - name: Assert no new key-cleanup lines
+      ansible.builtin.assert:
+        that: cleanup_line_count | int == lines_before_restart | int
+        fail_msg: "key cleanup ran again after restart: {{ lines_before_restart }} -> {{ cleanup_line_count }} cleanup log lines"
+
+    - name: Fingerprint again, every revision by change vector too (after restart)
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ pc_all_ids }}"
+        verify_change_vectors: true
+      register: _fp_restart
+
+    - name: Assert revisions unchanged and all found by change vector
+      ansible.builtin.assert:
+        that:
+          - _fp_restart.fingerprints == fp_before
+          - _fp_restart.change_vector_failures_count | int == 0
+        fail_msg: >-
+          after restart: fingerprints {{ 'unchanged' if _fp_restart.fingerprints == fp_before else 'CHANGED' }},
+          {{ _fp_restart.change_vector_failures_count }} revisions not found by change vector (first 50):
+          {{ _fp_restart.change_vector_failures }}
+
+
+- name: Created on 5.4 -- step 5 -- next write prunes back to keep
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../rkc-common/vars.yml, vars.yml]
+  tasks:
+    - name: Write once more to every Pruned doc
+      ansible.builtin.uri:
+        url: "{{ base_url }}/databases/{{ pc_db }}/docs?id={{ item | urlencode }}"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body:
+          v: next-write
+          "@metadata": { "@collection": "Pruned" }
+        status_code: [201]
+      loop: "{{ pc_pruned_ids }}"
+
+    - name: Fingerprint the written docs
+      ravendb_revisions_fingerprint:
+        ravendb_domain: "{{ ravendb_domain }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_cert: "{{ cert_ca_crt }}"
+        target: "{{ pc_node }}"
+        db_name: "{{ pc_db }}"
+        ids: "{{ pc_pruned_ids }}"
+      register: _fp_written
+
+    - name: Assert every written doc is at exactly keep {{ pc_pruned_keep }}
+      ansible.builtin.assert:
+        that: _wrong | length == 0
+        fail_msg: "{{ _wrong | length }} doc(s) not at keep after the next write: {{ _wrong[:20] }}"
+      vars:
+        _wrong: >-
+          {%- set out = [] -%}
+          {%- for k in pc_pruned_ids if _fp_written.fingerprints[k].count != pc_pruned_keep | int -%}
+          {%- set _ = out.append(k ~ ': ' ~ _fp_written.fingerprints[k].count) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Tombstones by kind after the next write
+      ansible.builtin.include_tasks: ../rkc-common/tombstone_kinds.yml
+      vars: { tk_node: "{{ pc_node }}", tk_db: "{{ pc_db }}" }
+
+    - name: Assert the pruning left one revision tombstone per written doc
+      ansible.builtin.assert:
+        that: tombstone_kinds.revisions | int >= pc_pruned_ids | length
+        fail_msg: "{{ tombstone_kinds.revisions }} revision tombstones after writing {{ pc_pruned_ids | length }} Pruned docs (expected >= that)"
+
+    - name: "RESULT: a database created on 5.4 -- PASSED"
+      ansible.builtin.debug:
+        msg:
+          - "PASSED: a database created on {{ from54.version }}, upgraded to {{ v_before.json.FullVersion }}, then to {{ v_after.json.FullVersion }}"
+          - "OK  6.2 showed the 5.4 data unchanged (not the build under test, but checked)"
+          - "OK  every doc's revisions unchanged after the key cleanup and a restart; all {{ attachments_checked_before }} attachments read back; all {{ pc_total_revisions }} revisions found by change vector"
+          - "OK  revision tombstones from 5.4 and 6.2 all kept through the key cleanup; the tombstone cleaner then deleted every tombstone"
+          - "OK  no orphan revisions; the key cleanup did not run again after a restart"
+          - "OK  pruning works on the next write ({{ pc_pruned_ids | length }} docs written on both versions, back to exactly keep {{ pc_pruned_keep }})"

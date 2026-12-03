@@ -1,0 +1,23 @@
+# scenarios/company-1/RKC11/slow_state.yml -- task file.
+# Reads whether the slow node's key cleanup is still running (no "is done" line yet) and its last
+# progress line.  Requires: ss_label (what the test is doing now).
+# Sets: rk_slow ({cleaning, last}).  Appends {label, at, cleaning} to rk_window.
+
+- name: Is {{ rk_slow_node }} still cleaning? ({{ ss_label }})
+  ansible.builtin.shell: |
+    l=$(docker exec {{ rk_slow_node }} sh -c "grep -rhF -- '{{ cleanup_any_pattern }}' {{ log_dir }} 2>/dev/null" \
+      | grep -F '|{{ rk_db }}|' | LC_ALL=C sort)
+    echo "DONE=$(printf '%s\n' "$l" | grep -cF '{{ cleanup_done_pattern }}')"
+    echo "LAST=$(printf '%s\n' "$l" | grep -F '{{ cleanup_progress_pattern }}' | tail -1 | cut -c1-300)"
+  args: { executable: /bin/bash }
+  register: _ss
+  changed_when: false
+
+- name: Keep it
+  ansible.builtin.set_fact:
+    rk_slow:
+      cleaning: "{{ (_ss.stdout | regex_search('DONE=(\\d+)', '\\1') | first | int) == 0 }}"
+      last: "{{ _ss.stdout_lines | select('match', '^LAST=') | first | regex_replace('^LAST=', '') }}"
+    rk_window: >-
+      {{ rk_window + [{'label': ss_label, 'at': lookup('pipe', 'date +%s') | int,
+                       'cleaning': (_ss.stdout | regex_search('DONE=(\d+)', '\1') | first | int) == 0}] }}
