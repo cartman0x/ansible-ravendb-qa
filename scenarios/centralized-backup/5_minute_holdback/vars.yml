@@ -1,0 +1,29 @@
+# scenarios/centralized-backup/5_minute_holdback/vars.yml -- inputs for 5_minute_holdback.yml.
+# Every key can be overridden with -e on the command line.
+
+hb_node: "1a"
+hb_db: five_minute_holdback
+
+# The task: a full backup every 10 minutes, local destination.  The period must be long enough that
+# the slot after the held-back one comes after the overdue run (validated in the playbook).
+hb_full_every_min: 10
+
+# Data written once before the rounds: hb_seed_docs documents padded to ~hb_seed_pad_bytes each
+# (scripts/revisions_loader.py; 200k x 1 KB = ~200 MB).
+hb_seed_docs: 200000
+hb_seed_pad_bytes: 1024
+
+# Restart RavenDB this many seconds before the registered slot, so the slot falls inside the hold.
+hb_restart_lead_secs: 60
+
+# The server's settings (both at their defaults): the hold after startup
+# (Backup.ServerStartupGracePeriodInSec) and how often the runner checks
+# (Backup.BackupRunnerFrequencyInSec).  The overdue backup must start at the first check after
+# the hold, i.e. within hb_runner_secs + hb_slack_secs of the hold ending.
+hb_grace_secs: 300
+hb_runner_secs: 60
+hb_slack_secs: 30
+
+# Derived -- not meant to be overridden.
+hb_base_url: "https://{{ hb_node }}.{{ ravendb_domain }}"
+hb_full_cron: "*/{{ hb_full_every_min }} * * * *"

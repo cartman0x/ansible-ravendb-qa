@@ -1,0 +1,221 @@
+##################################################################################################
+# scenarios/centralized-backup/one_backup_per_slot/one_backup_per_slot.yml -- SCHEDULED FULL AND INCREMENTAL BACKUPS EACH RUN ONCE PER SLOT, ONE node.
+#
+# Pre-conditions:
+#   - single node, local backup destination, Backup.BackupRunnerFrequencyInSec at its default (60);
+#   - the database has data (sk_seed_docs documents of ~sk_seed_pad_bytes each), so full backups take
+#     real time and are much larger than incrementals;
+#   - task: full every 30 min (*/30 * * * *), incremental every 5 min (*/5 * * * *).
+#
+# Steps:
+#   1. keep writing documents to the database and let the task run for 2 hours (sk_soak_minutes);
+#   2. list the backup folder: a .ravendb-full-backup file at every full slot and a
+#      .ravendb-incremental-backup file at every slot in between.
+#
+# What fails (check_backup_files.py):
+#   - a slot without a backup file, or with more than one;
+#   - the wrong kind at a slot (the task's first backup is always full);
+#   - an incremental outside the folder of the full before it;
+#   - an incremental as big as a full (>= sk_max_incr_ratio of the full before it): it backed up the
+#     whole database again;
+#   - a backup file outside every slot;
+#   - the task's backup status reports an error.
+#
+# RUN (lab already up; ../run.sh one_backup_per_slot <build> builds the lab and runs this)
+#   ansible-playbook scenarios/centralized-backup/one_backup_per_slot/one_backup_per_slot.yml
+#   shorter dry run: -e sk_soak_minutes=15
+##################################################################################################
+
+
+- name: One backup per slot -- pre -- validate, share inputs, check the server clock
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - target_mode | default('docker') == 'docker'
+          - sk_full_every_min | int % sk_incr_every_min | int == 0
+          - 60 % sk_full_every_min | int == 0
+          - sk_soak_minutes | int >= sk_incr_every_min | int
+          - sk_slot_tolerance_secs | int < sk_incr_every_min | int * 60
+        fail_msg: >-
+          Docker mode only; sk_incr_every_min must divide sk_full_every_min, which must divide 60;
+          sk_soak_minutes at least one incremental period; sk_slot_tolerance_secs < one incremental period.
+
+    # Facts, not vars: the imported schedule_backup.yml can't see vars.yml, and backup_path must be
+    # computed once (as a var, its date lookup would give a new folder name at every use).
+    - name: Share the inputs with the imported schedule_backup.yml; pick a fresh backup folder
+      ansible.builtin.set_fact:
+        sk_node: "{{ sk_node }}"
+        sk_db: "{{ sk_db }}"
+        sk_full_cron: "{{ sk_full_cron }}"
+        sk_incr_cron: "{{ sk_incr_cron }}"
+        sk_backup_path: "/backups/one-backup-per-slot-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Server clock must be UTC
+      community.docker.docker_container_exec:
+        container: "{{ sk_node }}"
+        argv: [date, +%z]
+      register: tz
+      changed_when: false
+      failed_when: tz.stdout | trim != '+0000'
+
+
+# Start from a clean state every run: no old documents, and no backup task left from an earlier run
+# (an updated task keeps its history, so its first backup here might not be a full).
+- name: One backup per slot -- delete the database left from an earlier run (skipped if none)
+  ansible.builtin.import_playbook: ../../../toolbox/db/delete_database.yml
+  vars:
+    cluster_leader: "{{ sk_node }}"
+    db_name: "{{ sk_db }}"
+
+
+- name: One backup per slot -- create the database
+  ansible.builtin.import_playbook: ../../../toolbox/db/create_database.yml
+  vars:
+    cluster_leader: "{{ sk_node }}"
+    db_name: "{{ sk_db }}"
+    replication_factor: 1
+
+
+- name: One backup per slot -- seed the database
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Write {{ sk_seed_docs }} documents (~{{ sk_seed_pad_bytes }} bytes each)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../../../scripts/revisions_loader.py"
+          - --target={{ sk_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ sk_db }}
+          - --collection=Seed
+          - --id-prefix=seed
+          - --docs={{ sk_seed_docs }}
+          - --revs=1
+          - --pad-bytes={{ sk_seed_pad_bytes }}
+      changed_when: true
+
+
+- name: One backup per slot -- start the writer
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: "Create the work dir on this machine for following files: writer pid + log, file listing, report"
+      ansible.builtin.file: { path: "{{ sk_work_dir }}", state: directory, mode: "0755" }
+
+    - name: Start the writer (step 1)
+      ansible.builtin.shell: |
+        set -eu
+        cd "{{ sk_work_dir }}"
+        if [ -f writer.pid ] && kill -0 "$(cat writer.pid)" 2>/dev/null; then kill -TERM "$(cat writer.pid)"; sleep 1; fi
+        nohup bash "{{ playbook_dir }}/writer.sh" "{{ sk_db_url }}" load/doc \
+          "{{ sk_write_interval_secs }}" "{{ cert_dir }}/client.pem" "{{ cert_ca_crt }}" > writer.log 2>&1 < /dev/null &
+        echo $! > writer.pid
+        sleep 3
+        kill -0 "$(cat writer.pid)" || { cat writer.log; exit 1; }
+        tail -n 1 writer.log
+      register: writer_start
+      changed_when: true
+
+    - name: Writer started
+      ansible.builtin.debug:
+        msg:
+          - "{{ writer_start.stdout }}"
+          - "Watch it from another shell:  tail -F {{ sk_work_dir }}/writer.log"
+
+
+- name: One backup per slot -- create the backup task
+  ansible.builtin.import_playbook: ../../../toolbox/backup/schedule_backup.yml
+  vars:
+    target: "{{ sk_node }}"
+    db_name: "{{ sk_db }}"
+    task_name: one-backup-per-slot
+    full_cron: "{{ sk_full_cron }}"
+    incremental_cron: "{{ sk_incr_cron }}"
+    backup_path: "{{ sk_backup_path }}"
+
+
+- name: One backup per slot -- run for {{ sk_soak_minutes | default(120) }} min, then check the backup folder
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  vars:
+    first_slot: "{{ task_info.NextBackup.DateTime[:19] }}"
+    slots: "{{ (sk_soak_minutes | int) // (sk_incr_every_min | int) }}"
+  tasks:
+    - name: Run, check, and always stop the writer
+      block:
+        - name: Plan
+          ansible.builtin.debug:
+            msg:
+              - "Task '{{ task_info.TaskName }}' (TaskId {{ task_info.TaskId }}) on {{ sk_db }}, folder {{ sk_backup_path }}"
+              - "Full {{ sk_full_cron }} | incremental {{ sk_incr_cron }}"
+              - "{{ slots }} slots from {{ first_slot }} UTC; checking once the last one's window closes
+                 (~{{ (sk_soak_minutes | int) + 5 }} min from now)"
+              - "Writer log: tail -F {{ sk_work_dir }}/writer.log"
+
+        - name: Let the task run; the writer must stay alive (step 1)
+          ansible.builtin.shell: |
+            set -u
+            # Wake once the window of the last slot has closed.
+            wake=$(( $(date -u -d "{{ first_slot }}Z" +%s) + ({{ slots }} - 1) * {{ sk_incr_every_min }} * 60 + {{ sk_slot_tolerance_secs }} + 30 ))
+            while [ "$(date -u +%s)" -lt "$wake" ]; do
+              kill -0 "$(cat {{ sk_work_dir }}/writer.pid)" 2>/dev/null || { echo "WRITER DIED"; tail -n 20 {{ sk_work_dir }}/writer.log; exit 1; }
+              sleep 30
+            done
+            echo "woke at $(date -u +%FT%TZ)"
+          changed_when: false
+
+        - name: The task reports no backup error
+          ansible.builtin.uri:
+            url: "{{ sk_base_url }}/periodic-backup/status?name={{ sk_db | urlencode }}&taskId={{ task_info.TaskId }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            return_content: true
+          register: bstatus
+          failed_when: bstatus.json.Status.Error is not none and bstatus.json.Status.Error.Exception is not none
+
+        # The listing and the report stay in the work dir.  A mismatch fails this task, and the
+        # failure output shows the report.
+        - name: List the backup folder and check the files against the slots (step 2)
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            docker exec {{ sk_node }} find {{ sk_backup_path }} -type f -printf '%s %P\n'
+            | tee {{ sk_work_dir }}/listing.txt
+            | python3 -I {{ playbook_dir }}/check_backup_files.py
+            --first-slot {{ first_slot }} --slots {{ slots }}
+            --incr-every {{ sk_incr_every_min }} --full-every {{ sk_full_every_min }}
+            --tolerance-sec {{ sk_slot_tolerance_secs }} --max-incr-ratio {{ sk_max_incr_ratio }}
+            | tee {{ sk_work_dir }}/report.txt
+          args: { executable: /bin/bash }
+          register: check
+          changed_when: false
+
+        - name: Report
+          ansible.builtin.debug:
+            msg: "{{ check.stdout_lines }}"
+
+      always:
+        - name: Stop the writer
+          ansible.builtin.shell: |
+            cd "{{ sk_work_dir }}" || exit 0
+            [ -f writer.pid ] && kill -TERM "$(cat writer.pid)" 2>/dev/null; sleep 1; rm -f writer.pid
+            echo "writes ok=$(grep -c ' ok ' writer.log) failed=$(grep -c ' FAIL ' writer.log)"
+          register: writer_stop
+          changed_when: true
+
+        - name: Writer summary
+          ansible.builtin.debug:
+            msg: "{{ writer_stop.stdout }}"

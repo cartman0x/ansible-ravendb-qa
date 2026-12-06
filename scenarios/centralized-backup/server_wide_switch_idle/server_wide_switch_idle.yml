@@ -1,0 +1,202 @@
+##################################################################################################
+# scenarios/centralized-backup/server_wide_switch_idle/server_wide_switch_idle.yml -- DISABLING A
+# SERVER-WIDE BACKUP: THE STUDIO SWITCH LOADS IDLE DATABASES, AN EDIT SAVED WITH DISABLED ON DOESN'T.
+# ONE node.
+#
+# Two ways to disable the same server-wide backup task treat idle (unloaded) databases differently:
+#   - the Studio switch (POST /admin/configuration/server-wide/state?...&disable=true) loads them;
+#   - editing the task and saving it with Disabled on (PUT /admin/configuration/server-wide/backup)
+#     leaves them idle.
+# Not introduced by the centralized backup runner (RavenDB-24994); this scenario pins the current
+# behaviour.  The switch also loads them when it enables the task (reported, not checked).
+#
+# Pre-conditions:
+#   - single node; the lab installed with short idle settings, or the idle waits time out (sw_idle_timeout_secs):
+#       -e '{"ravendb_settings": {"Databases.MaxIdleTimeInSec": 60, "Databases.FrequencyToCheckForIdleInSec": 10}}'
+#   - two empty databases (sw_dbs) and a server-wide backup task that is never due (sw_full_cron).
+#     NOTE: a server-wide task applies to every database on the node; it is left disabled at the end.
+#
+# Steps:
+#   1. let both databases go idle; disable the task with the switch       -> expected: both load;
+#   2. let them go idle; enable it with the switch; let them go idle again;
+#   3. edit the task, save it with Disabled on, leave it disabled          -> expected: both stay idle.
+#
+# What fails (the verdict comes at the end):
+#   - step 1: a database did not load within sw_watch_secs;
+#   - step 3: a database loaded within sw_watch_secs;
+#   - a backup file was written;
+#   - check_decisions.py: per database, no Waiting "The task is disabled." for each of the two disables,
+#     or the task Started / Completed / Failed.
+#   A database that never goes idle (sw_idle_timeout_secs) stops the run: it can't test anything.
+#
+# RUN (lab already up; ../run.sh server_wide_switch_idle <build> -e '{"ravendb_settings": ...}' builds the lab and runs this)
+#   ansible-playbook scenarios/centralized-backup/server_wide_switch_idle/server_wide_switch_idle.yml
+##################################################################################################
+
+
+- name: Server-wide switch vs idle -- pre -- share inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Share the inputs with the imported playbooks.
+      ansible.builtin.set_fact:
+        sw_node: "{{ sw_node }}"
+        sw_dbs: "{{ sw_dbs }}"
+        sw_task: "{{ sw_task }}"
+        sw_full_cron: "{{ sw_full_cron }}"
+        sw_backup_path: "/backups/server-wide-switch-idle-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+        sw_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+
+- name: Server-wide switch vs idle -- delete the databases left from an earlier run (skipped if none)
+  ansible.builtin.import_playbook: ../../../toolbox/db/delete_database.yml
+  vars:
+    cluster_leader: "{{ sw_node }}"
+    db_name: "{{ sw_dbs[0] }}"
+
+- name: Server-wide switch vs idle -- (second database)
+  ansible.builtin.import_playbook: ../../../toolbox/db/delete_database.yml
+  vars:
+    cluster_leader: "{{ sw_node }}"
+    db_name: "{{ sw_dbs[1] }}"
+
+
+- name: Server-wide switch vs idle -- create the databases
+  ansible.builtin.import_playbook: ../../../toolbox/db/create_database.yml
+  vars:
+    cluster_leader: "{{ sw_node }}"
+    db_name: "{{ sw_dbs[0] }}"
+    replication_factor: 1
+
+- name: Server-wide switch vs idle -- (second database)
+  ansible.builtin.import_playbook: ../../../toolbox/db/create_database.yml
+  vars:
+    cluster_leader: "{{ sw_node }}"
+    db_name: "{{ sw_dbs[1] }}"
+    replication_factor: 1
+
+
+# Also re-enables the task if an earlier run left it disabled (matched by name).
+- name: Server-wide switch vs idle -- create the server-wide backup task
+  ansible.builtin.import_playbook: ../../../toolbox/backup/schedule_backup.yml
+  vars:
+    target: "{{ sw_node }}"
+    server_wide: true
+    db_name: "{{ sw_dbs[0] }}"
+    task_name: "{{ sw_task }}"
+    full_cron: "{{ sw_full_cron }}"
+    backup_path: "{{ sw_backup_path }}"
+
+
+- name: Server-wide switch vs idle -- steps 1-3
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  vars:
+    state_url: "{{ sw_base_url }}/admin/configuration/server-wide/state?type=Backup&name={{ sw_task | urlencode }}"
+  tasks:
+    - name: Step 1 -- let the databases go idle
+      ansible.builtin.include_tasks: wait_idle.yml
+
+    - name: Step 1 -- disable the task with the switch
+      ansible.builtin.uri:
+        url: "{{ state_url }}&disable=true"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Step 1 -- watch
+      ansible.builtin.include_tasks: watch_loaded.yml
+      vars:
+        sw_step: switch_disable
+
+    - name: Step 2 -- let the databases go idle
+      ansible.builtin.include_tasks: wait_idle.yml
+
+    - name: Step 2 -- enable the task with the switch
+      ansible.builtin.uri:
+        url: "{{ state_url }}&disable=false"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Step 2 -- watch (reported, not checked)
+      ansible.builtin.include_tasks: watch_loaded.yml
+      vars:
+        sw_step: switch_enable
+
+    - name: Step 2 -- let the databases go idle again
+      ansible.builtin.include_tasks: wait_idle.yml
+
+    # Edited here, not with schedule_backup.yml: it waits on /databases/<db>/tasks, which loads the database.
+    # Like the Studio's edit: read the task, save it back with Disabled on.
+    - name: Step 3 -- read the task
+      ansible.builtin.uri:
+        url: "{{ sw_base_url }}/admin/configuration/server-wide/tasks?type=Backup&name={{ sw_task | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: sw_cfg
+
+    - name: Step 3 -- save it with Disabled on
+      ansible.builtin.uri:
+        url: "{{ sw_base_url }}/admin/configuration/server-wide/backup"
+        method: PUT
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        body_format: json
+        body: "{{ sw_cfg.json.Results | selectattr('Name', 'equalto', sw_task) | first | combine({'Disabled': true}) }}"
+        status_code: [200, 201]
+
+    - name: Step 3 -- watch
+      ansible.builtin.include_tasks: watch_loaded.yml
+      vars:
+        sw_step: edit_disable
+
+    - name: List the backup files written
+      ansible.builtin.shell: docker exec {{ sw_node }} find {{ sw_backup_path }} -type f 2>/dev/null || true
+      register: sw_files
+      changed_when: false
+
+    # websocket-client lives in the ravendb client venv (set up by create_database.yml).
+    - name: Check the decision log
+      ansible.builtin.command:
+        argv:
+          - "{{ lookup('env', 'HOME') }}/.ravendb_ansible/bin/python"
+          - "{{ playbook_dir }}/check_decisions.py"
+          - --url
+          - "wss://{{ sw_node }}.{{ ravendb_domain }}/admin/periodic-backup/decision-log/watch"
+          - --cert
+          - "{{ cert_dir }}/client.pem"
+          - --ca
+          - "{{ cert_ca_crt }}"
+          - --db
+          - "{{ sw_dbs[0] }}"
+          - --db
+          - "{{ sw_dbs[1] }}"
+          - --task
+          - "Server Wide Backup, {{ sw_task }}"
+          - --since
+          - "{{ sw_since }}"
+          - --dump
+          - /tmp/server-wide-switch-idle-decision-log.json
+      register: check
+      changed_when: false
+      failed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ ['Loaded within ' ~ sw_watch_secs ~ ' s after each step: ' ~ sw_loaded,
+                  'Backup files: ' ~ (sw_files.stdout_lines | length)] + check.stdout_lines + check.stderr_lines }}"
+
+    - name: Verdict
+      ansible.builtin.assert:
+        that:
+          - sw_loaded.switch_disable | sort == sw_dbs | sort
+          - sw_loaded.edit_disable | length == 0
+          - sw_files.stdout_lines | length == 0
+          - check.rc == 0
+        fail_msg: "FAIL -- loaded after each step: {{ sw_loaded }}; backup files: {{ sw_files.stdout_lines | length }}; decision log rc {{ check.rc }} (report above)"
+        success_msg: "PASS -- the switch loaded both idle databases, the edit left them idle; no backup ran"

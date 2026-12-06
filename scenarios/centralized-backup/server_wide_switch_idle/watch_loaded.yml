@@ -1,0 +1,27 @@
+# scenarios/centralized-backup/server_wide_switch_idle/watch_loaded.yml -- task file: for sw_watch_secs,
+# poll every database in sw_dbs once a second; record which ones got loaded as sw_loaded[sw_step].
+# Input: sw_step (the name of the action just taken).
+
+- name: Watch {{ sw_dbs | join(', ') }} for {{ sw_watch_secs }} s -- which ones load?
+  ansible.builtin.shell: |
+    end=$(( $(date +%s) + {{ sw_watch_secs }} )); seen=""
+    while [ "$(date +%s)" -lt "$end" ]; do
+      for db in {{ sw_dbs | join(' ') }}; do
+        case " $seen " in *" $db "*) continue ;; esac
+        r=$(curl -sf --cert {{ cert_dir }}/client.pem --cacert {{ cert_ca_crt }} \
+          "{{ sw_base_url }}/debug/is-loaded?name=$db") || { echo "is-loaded failed for $db" >&2; exit 1; }
+        echo "$r" | grep -Eq '"IsLoaded": ?true' && seen="$seen $db"
+      done
+      sleep 1
+    done
+    echo $seen
+  register: watch
+  changed_when: false
+
+- name: Record what loaded after '{{ sw_step }}'
+  ansible.builtin.set_fact:
+    sw_loaded: "{{ sw_loaded | default({}) | combine({sw_step: watch.stdout.split()}) }}"
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ sw_step }}: loaded within {{ sw_watch_secs }} s -> {{ watch.stdout.split() or 'none' }}"

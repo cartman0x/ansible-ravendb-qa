@@ -1,0 +1,13 @@
+# scenarios/centralized-backup/server_wide_switch_idle/wait_idle.yml -- task file: wait until every
+# database in sw_dbs is unloaded.  /debug/is-loaded is a server call: it doesn't load the database.
+
+- name: Wait until {{ sw_dbs | join(', ') }} are idle (unloaded)
+  ansible.builtin.uri:
+    url: "{{ sw_base_url }}/debug/is-loaded?name={{ item | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: idle
+  until: not idle.json.IsLoaded
+  retries: "{{ sw_idle_timeout_secs | int // 5 }}"
+  delay: 5
+  loop: "{{ sw_dbs }}"

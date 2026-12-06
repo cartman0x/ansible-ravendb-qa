@@ -1,0 +1,369 @@
+##################################################################################################
+# scenarios/centralized-backup/5_minute_holdback/5_minute_holdback.yml -- BACKUPS ARE HELD BACK FOR
+# 5 MINUTES AFTER A SERVER RESTART, ONE node.
+#
+# After a restart the backup runner holds every scheduled backup for Backup.ServerStartupGracePeriodInSec
+# (default 300 s).  A backup that became overdue during the hold runs as soon as the hold ends -- at
+# the runner's first check after it (Backup.BackupRunnerFrequencyInSec, default 60 s).
+#
+# Pre-conditions:
+#   - single node, local backup destination, both settings above at their defaults;
+#   - the database has data (hb_seed_docs documents of ~hb_seed_pad_bytes each), so the backups and
+#     round 2's database load are not trivially fast;
+#   - task: a full backup every 10 minutes (*/10 * * * *).
+#
+# Steps (in each of two rounds):
+#   1. register when the next backup is due;
+#   2. restart the server 60 s before it (hb_restart_lead_secs), so it becomes overdue during the hold;
+#   3. watch the decision log: a "Startup" hold entry, then the task starting once the hold ends.
+# Round 1 'loaded':   the database is loaded right after the restart.
+# Round 2 'unloaded': nothing touches the database; it must still be unloaded right after the restart
+#                     and 15 s before the hold ends, and the runner must load it itself -- the
+#                     database's own 60 s load grace must not delay the backup.
+#
+# What fails (check_holdback.py, per round; the verdict comes after both):
+#   - no server "Startup" entry in the decision log, or one logged after the hold ended;
+#   - the task started during the hold;
+#   - the task started later than one runner check (+ hb_slack_secs) after the hold ended, or never;
+#   - round 2: the database was loaded before the hold ended (the round stops: it can't test anything).
+#
+# RUN (lab already up; ../run.sh 5_minute_holdback <build> builds the lab and runs this)
+#   ansible-playbook scenarios/centralized-backup/5_minute_holdback/5_minute_holdback.yml
+##################################################################################################
+
+
+- name: 5-minute holdback -- pre -- validate, share inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - 60 % hb_full_every_min | int == 0
+          - hb_restart_lead_secs | int < hb_grace_secs | int - 60
+          - hb_full_every_min | int * 60 > hb_restart_lead_secs | int + hb_grace_secs | int + hb_runner_secs | int + hb_slack_secs | int
+        fail_msg: >-
+          hb_full_every_min must divide 60; hb_restart_lead_secs must leave the slot inside the hold
+          (< hb_grace_secs - 60); and the next slot must come after the overdue run
+          (hb_full_every_min * 60 > lead + grace + runner + slack).
+
+    - name: Share the inputs with the imported playbooks.
+      ansible.builtin.set_fact:
+        hb_node: "{{ hb_node }}"
+        hb_db: "{{ hb_db }}"
+        hb_full_cron: "{{ hb_full_cron }}"
+        hb_backup_path: "/backups/five-minute-holdback-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+
+- name: 5-minute holdback -- delete the database left from an earlier run (skipped if none)
+  ansible.builtin.import_playbook: ../../../toolbox/db/delete_database.yml
+  vars:
+    cluster_leader: "{{ hb_node }}"
+    db_name: "{{ hb_db }}"
+
+
+- name: 5-minute holdback -- create the database
+  ansible.builtin.import_playbook: ../../../toolbox/db/create_database.yml
+  vars:
+    cluster_leader: "{{ hb_node }}"
+    db_name: "{{ hb_db }}"
+    replication_factor: 1
+
+
+- name: 5-minute holdback -- seed the database
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Write {{ hb_seed_docs }} documents (~{{ hb_seed_pad_bytes }} bytes each)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../../../scripts/revisions_loader.py"
+          - --target={{ hb_node }}
+          - --domain={{ ravendb_domain }}
+          - --cert={{ cert_dir }}/client.pem
+          - --ca={{ cert_ca_crt }}
+          - --db={{ hb_db }}
+          - --collection=Seed
+          - --id-prefix=seed
+          - --docs={{ hb_seed_docs }}
+          - --revs=1
+          - --pad-bytes={{ hb_seed_pad_bytes }}
+      changed_when: true
+
+
+- name: 5-minute holdback -- create the backup task
+  ansible.builtin.import_playbook: ../../../toolbox/backup/schedule_backup.yml
+  vars:
+    target: "{{ hb_node }}"
+    db_name: "{{ hb_db }}"
+    task_name: five-minute-holdback
+    full_cron: "{{ hb_full_cron }}"
+    backup_path: "{{ hb_backup_path }}"
+
+
+##### Round 1 'loaded': the database is loaded right after the restart. ###########################
+
+- name: 5-minute holdback -- round 1 (loaded) -- register the next backup, wait until just before it
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    # The task's next slot, or a later one if it is too close to restart in time.
+    - name: Register the next backup and wait until {{ hb_restart_lead_secs }} s before it
+      ansible.builtin.shell: |
+        set -eu
+        slot=$(date -u -d "{{ task_info.NextBackup.DateTime[:19] }}Z" +%s)
+        now=$(date -u +%s)
+        while [ $(( slot - {{ hb_restart_lead_secs }} - now )) -lt 20 ]; do slot=$(( slot + {{ hb_full_every_min | int * 60 }} )); done
+        date -u -d "@$slot" +%FT%T
+        sleep $(( slot - {{ hb_restart_lead_secs }} - $(date -u +%s) ))
+      register: wait_slot
+      changed_when: false
+
+    - name: Remember the slot
+      ansible.builtin.set_fact:
+        hb_slot: "{{ wait_slot.stdout_lines[0] }}"
+
+    - name: Restarting now
+      ansible.builtin.debug:
+        msg: "Round 1 (loaded): registered slot {{ hb_slot }} UTC (TaskId {{ task_info.TaskId }}); restarting {{ hb_node }} {{ hb_restart_lead_secs }} s before it."
+
+
+- name: 5-minute holdback -- round 1 (loaded) -- restart the server
+  ansible.builtin.import_playbook: ../../../toolbox/service/restart_ravendb.yml
+  vars:
+    # workaround with hostvars because restart_ravendb.yml won't see facts. 
+    target: "{{ hostvars['localhost'].hb_node if hostvars is defined else 'syntax-check' }}"
+
+
+- name: 5-minute holdback -- round 1 (loaded) -- watch the decision log (step 3)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Read the server's start time
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/admin/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats
+
+    # So the database's own 60 s load grace (Backup.DatabaseLoadedGracePeriodInSec) ends well inside
+    # the hold and only the startup hold is tested.
+    - name: Load the database now
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/databases/{{ hb_db | urlencode }}/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg:
+          - "Server started {{ stats.json.StartUpTime[:19] }} UTC; the hold ends {{ hb_grace_secs }} s later."
+          - "Waiting for the overdue backup (up to {{ hb_grace_secs | int + hb_runner_secs | int + hb_slack_secs | int + 60 }} s)."
+
+    - name: Wait for the task's first backup after the restart
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/periodic-backup/status?name={{ hb_db | urlencode }}&taskId={{ task_info.TaskId }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        return_content: true
+      register: bstatus
+      until: (bstatus.json.Status.LastFullBackupInternal | default('', true))[:19] >= stats.json.StartUpTime[:19]
+      retries: "{{ ((hb_grace_secs | int + hb_runner_secs | int + hb_slack_secs | int + 60) / 10) | round(0, 'ceil') | int }}"
+      delay: 10
+      failed_when: false
+
+    # websocket-client lives in the ravendb client venv (set up by create_database.yml).
+    - name: Check the decision log
+      ansible.builtin.command:
+        argv:
+          - "{{ lookup('env', 'HOME') }}/.ravendb_ansible/bin/python"
+          - "{{ playbook_dir }}/check_holdback.py"
+          - --url
+          - "wss://{{ hb_node }}.{{ ravendb_domain }}/admin/periodic-backup/decision-log/watch"
+          - --cert
+          - "{{ cert_dir }}/client.pem"
+          - --ca
+          - "{{ cert_ca_crt }}"
+          - --task-id
+          - "{{ task_info.TaskId }}"
+          - --startup
+          - "{{ stats.json.StartUpTime }}"
+          - --slot
+          - "{{ hb_slot }}"
+          - --grace
+          - "{{ hb_grace_secs }}"
+          - --runner
+          - "{{ hb_runner_secs }}"
+          - --slack
+          - "{{ hb_slack_secs }}"
+          - --dump
+          - /tmp/five-minute-holdback-decision-log-loaded.json
+      register: check
+      changed_when: false
+      failed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ check.stdout_lines + check.stderr_lines }}"
+
+    # The verdict comes after both rounds, so a failure here doesn't skip round 2.
+    - name: Record the result
+      ansible.builtin.set_fact:
+        hb_results: "{{ hb_results | default({}) | combine({'loaded': check.rc == 0}) }}"
+
+
+##### Round 2 'unloaded': nothing touches the database after the restart. #########################
+
+- name: 5-minute holdback -- round 2 (unloaded) -- register the next backup, wait until just before it
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    # The task's next slot, or a later one if it is too close to restart in time.
+    - name: Register the next backup and wait until {{ hb_restart_lead_secs }} s before it
+      ansible.builtin.shell: |
+        set -eu
+        slot=$(date -u -d "{{ task_info.NextBackup.DateTime[:19] }}Z" +%s)
+        now=$(date -u +%s)
+        while [ $(( slot - {{ hb_restart_lead_secs }} - now )) -lt 20 ]; do slot=$(( slot + {{ hb_full_every_min | int * 60 }} )); done
+        date -u -d "@$slot" +%FT%T
+        sleep $(( slot - {{ hb_restart_lead_secs }} - $(date -u +%s) ))
+      register: wait_slot
+      changed_when: false
+
+    - name: Remember the slot
+      ansible.builtin.set_fact:
+        hb_slot: "{{ wait_slot.stdout_lines[0] }}"
+
+    - name: Restarting now
+      ansible.builtin.debug:
+        msg: "Round 2 (unloaded): registered slot {{ hb_slot }} UTC (TaskId {{ task_info.TaskId }}); restarting {{ hb_node }} {{ hb_restart_lead_secs }} s before it."
+
+
+- name: 5-minute holdback -- round 2 (unloaded) -- restart the server
+  ansible.builtin.import_playbook: ../../../toolbox/service/restart_ravendb.yml
+  vars:
+    # via hostvars: restart_ravendb.yml puts target in play names and hosts, which can't see facts
+    # (and --syntax-check has no hostvars at all)
+    target: "{{ hostvars['localhost'].hb_node if hostvars is defined else 'syntax-check' }}"
+
+
+- name: 5-minute holdback -- round 2 (unloaded) -- watch the decision log (step 3)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Read the server's start time
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/admin/stats"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: stats
+
+    # Nothing touches the database, so the runner must load it itself when the hold ends
+    # (DatabaseLoadedPolicy lets an unloaded database through, to wake it up).  Every call in this round
+    # (/admin/stats, /debug/is-loaded, /periodic-backup/status, the decision log) is a server call that
+    # doesn't load it.  If it is loaded anyway the round can't test anything, so it stops.
+    - name: The database is not loaded after the restart
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/debug/is-loaded?name={{ hb_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: loaded_after_restart
+      failed_when: loaded_after_restart.json.IsLoaded
+
+    - name: Wait until 15 s before the hold ends
+      ansible.builtin.shell: |
+        left=$(( $(date -u -d "{{ stats.json.StartUpTime[:19] }}Z" +%s) + {{ hb_grace_secs }} - 15 - $(date -u +%s) ))
+        [ "$left" -gt 0 ] && sleep "$left"; exit 0
+      changed_when: false
+
+    - name: The database is still not loaded
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/debug/is-loaded?name={{ hb_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: loaded_before_hold_end
+      failed_when: loaded_before_hold_end.json.IsLoaded
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg:
+          - "Server started {{ stats.json.StartUpTime[:19] }} UTC; the hold ends {{ hb_grace_secs }} s later."
+          - "Waiting for the overdue backup (up to {{ hb_grace_secs | int + hb_runner_secs | int + hb_slack_secs | int + 60 }} s)."
+
+    - name: Wait for the task's first backup after the restart
+      ansible.builtin.uri:
+        url: "{{ hb_base_url }}/periodic-backup/status?name={{ hb_db | urlencode }}&taskId={{ task_info.TaskId }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        return_content: true
+      register: bstatus
+      until: (bstatus.json.Status.LastFullBackupInternal | default('', true))[:19] >= stats.json.StartUpTime[:19]
+      retries: "{{ ((hb_grace_secs | int + hb_runner_secs | int + hb_slack_secs | int + 60) / 10) | round(0, 'ceil') | int }}"
+      delay: 10
+      failed_when: false
+
+    # websocket-client lives in the ravendb client venv (set up by create_database.yml).
+    - name: Check the decision log
+      ansible.builtin.command:
+        argv:
+          - "{{ lookup('env', 'HOME') }}/.ravendb_ansible/bin/python"
+          - "{{ playbook_dir }}/check_holdback.py"
+          - --url
+          - "wss://{{ hb_node }}.{{ ravendb_domain }}/admin/periodic-backup/decision-log/watch"
+          - --cert
+          - "{{ cert_dir }}/client.pem"
+          - --ca
+          - "{{ cert_ca_crt }}"
+          - --task-id
+          - "{{ task_info.TaskId }}"
+          - --startup
+          - "{{ stats.json.StartUpTime }}"
+          - --slot
+          - "{{ hb_slot }}"
+          - --grace
+          - "{{ hb_grace_secs }}"
+          - --runner
+          - "{{ hb_runner_secs }}"
+          - --slack
+          - "{{ hb_slack_secs }}"
+          - --dump
+          - /tmp/five-minute-holdback-decision-log-unloaded.json
+      register: check
+      changed_when: false
+      failed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ check.stdout_lines + check.stderr_lines }}"
+
+    # The verdict comes after both rounds, so a failure here doesn't skip round 2.
+    - name: Record the result
+      ansible.builtin.set_fact:
+        hb_results: "{{ hb_results | default({}) | combine({'unloaded': check.rc == 0}) }}"
+
+
+- name: 5-minute holdback -- verdict
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Both rounds passed
+      ansible.builtin.assert:
+        that:
+          - hb_results.loaded | default(false)
+          - hb_results.unloaded | default(false)
+        fail_msg: "FAIL -- round results: {{ hb_results | default({}) }} (reports above)"
+        success_msg: "PASS -- the backup was held back after both restarts and ran as soon as the hold ended"
