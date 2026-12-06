@@ -1,0 +1,150 @@
+# toolbox/backup/schedule_backup.yml -- create or update a scheduled backup task.
+#
+# Inputs: target (or ravendb_url), db_name, full_cron (required);
+#         server_wide (default false): create a server-wide task instead of a database task;
+#           db_name then picks which database's copy of the task to report on / wait for;
+#         excluded_databases (server_wide only; default: keep the existing task's list, else []);
+#         task_name (default "scheduled-backup"), incremental_cron (default none),
+#         backup_type ("Backup" default, or "Snapshot"),
+#         backup_path (default /backups/<db>-<task_name>/; server_wide: /backups/<task_name>/, RavenDB adds a folder per db),
+#         mentor_node, pin (default false), disabled (default false),
+#         wait_for_slot (default false), slot_timeout_secs (default 900).
+#
+# The task is matched by name: if it already exists it is updated, otherwise a new task is created.
+# Example: ansible-playbook toolbox/backup/schedule_backup.yml -e target=1a -e db_name=DB -e "full_cron='*/10 * * * *'" -e "incremental_cron='*/2 * * * *'"
+#          add -e server_wide=true for a server-wide task.
+
+- name: Create or update a scheduled backup task
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    base_url: "{{ ravendb_url if ravendb_url is defined else 'https://' ~ target ~ '.' ~ ravendb_domain }}"
+    use_certs: "{{ base_url is match('https://') }}"
+    client_pem: "{{ (cert_dir ~ '/client.pem') if use_certs else omit }}"
+    ca_file: "{{ cert_ca_crt if use_certs else omit }}"
+    backup_task_name: "{{ task_name | default('scheduled-backup') }}"
+    is_server_wide: "{{ server_wide | default(false) | bool }}"
+    db_url: "{{ base_url }}/databases/{{ db_name | urlencode }}"
+    db_task_name: "{{ ('Server Wide Backup, ' ~ backup_task_name) if is_server_wide else backup_task_name }}"
+    task_body:
+      Name: "{{ backup_task_name }}"
+      BackupType: "{{ backup_type | default('Backup') }}"
+      Disabled: "{{ disabled | default(false) | bool }}"
+      FullBackupFrequency: "{{ full_cron }}"
+      IncrementalBackupFrequency: "{{ incremental_cron | default(none) }}"
+      MentorNode: "{{ mentor_node | default(none) }}"
+      PinToMentorNode: "{{ pin | default(false) | bool }}"
+      LocalSettings:
+        Disabled: false
+        FolderPath: "{{ backup_path | default(('/backups/' ~ backup_task_name ~ '/') if is_server_wide else ('/backups/' ~ db_name ~ '-' ~ backup_task_name ~ '/')) }}"
+  tasks:
+    - name: Look up an existing database backup task
+      when: not is_server_wide
+      block:
+        - name: Check the db's ongoing tasks
+          ansible.builtin.uri:
+            url: "{{ db_url }}/tasks"
+            client_cert: "{{ client_pem }}"
+            ca_path: "{{ ca_file }}"
+            return_content: true
+          register: tasks_before
+
+        - name: Check if the scheduled backup task already exists
+          ansible.builtin.set_fact:
+            existing_task: "{{ tasks_before.json.OngoingTasks | selectattr('TaskType', 'equalto', 'Backup') | selectattr('TaskName', 'equalto', backup_task_name) | first | default(none) }}"
+
+    - name: Look up an existing server-wide backup task
+      when: is_server_wide
+      block:
+        - name: Check the server-wide backup tasks
+          ansible.builtin.uri:
+            url: "{{ base_url }}/admin/configuration/server-wide/tasks?type=Backup&name={{ backup_task_name | urlencode }}"
+            client_cert: "{{ client_pem }}"
+            ca_path: "{{ ca_file }}"
+            return_content: true
+          register: sw_before
+
+        - name: Check if the server-wide backup task already exists
+          ansible.builtin.set_fact:
+            existing_task: "{{ sw_before.json.Results | selectattr('Name', 'equalto', backup_task_name) | first | default(none) }}"
+
+    - name: Create/Update the database backup task
+      when: not is_server_wide
+      ansible.builtin.uri:
+        url: "{{ db_url }}/admin/periodic-backup"
+        method: POST
+        client_cert: "{{ client_pem }}"
+        ca_path: "{{ ca_file }}"
+        body_format: json
+        body: "{{ task_body | combine({'TaskId': existing_task.TaskId | default(0) | int}) }}"
+        status_code: [200, 201]
+        return_content: true
+
+    - name: Create/Update the server-wide backup task
+      when: is_server_wide
+      ansible.builtin.uri:
+        url: "{{ base_url }}/admin/configuration/server-wide/backup"
+        method: PUT
+        client_cert: "{{ client_pem }}"
+        ca_path: "{{ ca_file }}"
+        body_format: json
+        body: >-
+          {{ task_body | combine({
+               'TaskId': existing_task.TaskId | default(0) | int,
+               'ExcludedDatabases': excluded_databases | default(existing_task.ExcludedDatabases | default([], true))
+             }) }}
+        status_code: [200, 201]
+        return_content: true
+
+    - name: Wait until the task shows up on the database with a responsible node
+      ansible.builtin.uri:
+        url: "{{ db_url }}/tasks"
+        client_cert: "{{ client_pem }}"
+        ca_path: "{{ ca_file }}"
+        return_content: true
+      register: tasks_after
+      until: >-
+        ( tasks_after.json.OngoingTasks | selectattr('TaskType', 'equalto', 'Backup') | selectattr('TaskName', 'equalto', db_task_name) | first).ResponsibleNode.NodeTag | default('', true) | length > 0
+      retries: 15
+      delay: 2
+
+    - name: Remember the task's state
+      ansible.builtin.set_fact:
+        task_info: "{{ tasks_after.json.OngoingTasks | selectattr('TaskType', 'equalto', 'Backup') | selectattr('TaskName', 'equalto', db_task_name) | first }}"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ 'Updated' if existing_task else 'Created' }} {{ 'server-wide' if is_server_wide else 'database' }} task '{{ backup_task_name }}'; on database '{{ db_name }}' it is '{{ db_task_name }}' (TaskId {{ task_info.TaskId }})"
+          - "Full: {{ full_cron }} | Incremental: {{ incremental_cron | default('none') }}"
+          - "Responsible node: {{ task_info.ResponsibleNode.NodeTag }}{{ ' (pinned)' if (pin | default(false) | bool) else '' }}"
+          - "Next backup (UTC): {{ task_info.NextBackup.DateTime | default('none') }} ({{ 'full' if task_info.NextBackup.IsFull | default(false) else 'incremental' }})"
+
+    - name: Wait for the next scheduled run
+      when: wait_for_slot | default(false) | bool
+      block:
+        - name: Work out the slot time
+          ansible.builtin.set_fact:
+            slot_utc: "{{ task_info.NextBackup.DateTime[:19] }}"
+            slot_is_full: "{{ task_info.NextBackup.IsFull }}"
+
+        - name: Wait until the backup status moves past the slot (slot + up to one runner tick)
+          ansible.builtin.uri:
+            url: "{{ base_url }}/periodic-backup/status?name={{ db_name | urlencode }}&taskId={{ task_info.TaskId }}"
+            client_cert: "{{ client_pem }}"
+            ca_path: "{{ ca_file }}"
+            return_content: true
+          register: status
+          vars:
+            last_run: "{{ (status.json.Status.LastFullBackupInternal if slot_is_full else status.json.Status.LastIncrementalBackupInternal) | default('', true) }}"
+          until: status.json.Status is not none and last_run[:19] >= slot_utc
+          retries: "{{ (slot_timeout_secs | default(900) | int) // 10 }}"
+          delay: 10
+
+        - name: Report the run
+          ansible.builtin.debug:
+            msg:
+              - "Slot {{ slot_utc }} UTC ran as {{ 'full' if status.json.Status.IsFull else 'incremental' }}"
+              - "LastFullBackup: {{ status.json.Status.LastFullBackup }} | LastIncrementalBackup: {{ status.json.Status.LastIncrementalBackup }}"
+              - "Error: {{ status.json.Status.Error.Exception | default('none') if status.json.Status.Error else 'none' }}"

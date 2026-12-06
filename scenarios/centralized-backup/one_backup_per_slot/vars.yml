@@ -1,0 +1,38 @@
+# scenarios/centralized-backup/one_backup_per_slot/vars.yml -- inputs for one_backup_per_slot.yml.
+# Every key can be overridden with -e on the command line.
+
+sk_node: "1a"
+sk_db: one_backup_per_slot
+
+# The task: full every 30 min, incremental every 5 min, local destination.
+sk_full_every_min: 30
+sk_incr_every_min: 5
+
+# Data written once before the task (scripts/revisions_loader.py; 200k x 1 KB = ~200 MB).
+sk_seed_docs: 200000
+sk_seed_pad_bytes: 1024
+
+# The writer starts before the task is created and runs for the whole test: one document every
+# sk_write_interval_secs.  It gives every incremental slot changes to back up (RavenDB skips an
+# incremental when nothing changed).
+sk_write_interval_secs: 2
+
+# How long the task runs, counted from its first slot.  120 = 24 slots of 5 min.
+sk_soak_minutes: 120
+
+# A slot's backup file must be stamped within this many seconds after the slot
+# (Backup.BackupRunnerFrequencyInSec, default 60 s, + the backup itself).  Must be < sk_incr_every_min * 60.
+sk_slot_tolerance_secs: 240
+
+# An incremental must be smaller than this fraction of the full before it.  With the seed (~200 MB)
+# and the writer (~150 small documents per 5 min) a correct incremental is far below 1%.
+sk_max_incr_ratio: 0.1
+
+# Files on this machine: writer pid/log, the file listing and the report.
+sk_work_dir: /tmp/one-backup-per-slot
+
+# Derived -- not meant to be overridden.
+sk_base_url: "https://{{ sk_node }}.{{ ravendb_domain }}"
+sk_db_url: "{{ sk_base_url }}/databases/{{ sk_db | urlencode }}"
+sk_full_cron: "*/{{ sk_full_every_min }} * * * *"
+sk_incr_cron: "*/{{ sk_incr_every_min }} * * * *"

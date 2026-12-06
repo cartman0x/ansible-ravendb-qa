@@ -3,6 +3,9 @@
 # Inputs:  cluster_leader (any node in the cluster, e.g. 1a), db_name (required);
 #          timeout_secs (default 60), data_dir (default /var/lib/ravendb/data).
 #
+# A database that doesn't exist is skipped (nothing deleted, no restart), so it is safe to run
+# before creating a database from scratch.
+#
 # Example: ansible-playbook toolbox/db/delete_database.yml -K -e cluster_leader=1a -e db_name=Tenants
 
 - name: Delete from cluster topology + compute peers
@@ -21,7 +24,20 @@
           - db_name is defined
         fail_msg: "Required: -e cluster_leader=<node> -e db_name=<db>"
 
+    - name: Does {{ db_name }} exist?
+      ansible.builtin.uri:
+        url: "https://{{ cluster_leader }}.{{ ravendb_domain }}:443/admin/databases?name={{ db_name | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        status_code: [200, 404]
+      register: db_probe
+
+    - name: Note whether there is anything to delete
+      ansible.builtin.set_fact:
+        db_exists: "{{ db_probe.status == 200 }}"
+
     - name: Delete database via REST API (removes topology entry; files wiped manually below)
+      when: db_exists
       ansible.builtin.uri:
         url: "https://{{ cluster_leader }}.{{ ravendb_domain }}:443/admin/databases"
         method: DELETE
@@ -39,6 +55,7 @@
         client_cert: "{{ cert_dir }}/client.pem"
         ca_path: "{{ cert_ca_crt }}"
       register: dbs
+      when: db_exists
       retries: "{{ (timeout_secs | default(60) | int // 2) }}"
       delay: 2
       until: (dbs.json.Databases | default([]) | map(attribute='Name') | list) is not contains(db_name)
@@ -62,6 +79,11 @@
       ansible.builtin.set_fact:
         cluster_peers: "{{ groups['ravendb_nodes'] | select('match', '^' ~ cluster_id ~ '[a-z]$') | list }}"
       when: _is_ssh
+
+    - name: Nothing to delete -- wipe and restart no node
+      ansible.builtin.set_fact:
+        cluster_peers: []
+      when: not db_exists
 
     - name: Show the peers we're about to wipe
       ansible.builtin.debug:
@@ -147,4 +169,4 @@
 
     - name: Done
       ansible.builtin.debug:
-        msg: "DELETED  {{ db_name }} from cluster {{ hostvars['localhost'].cluster_id }} (topology entry gone + on-disk dir wiped on {{ hostvars['localhost'].cluster_peers | length }} node(s))"
+        msg: "{{ ('DELETED  ' ~ db_name ~ ' from cluster ' ~ hostvars['localhost'].cluster_id ~ ' (topology entry gone + on-disk dir wiped on ' ~ (hostvars['localhost'].cluster_peers | length) ~ ' node(s))') if hostvars['localhost'].db_exists else ('SKIPPED  ' ~ db_name ~ ' does not exist -- nothing to delete') }}"

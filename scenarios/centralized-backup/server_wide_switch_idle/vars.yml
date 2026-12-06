@@ -1,0 +1,22 @@
+# scenarios/centralized-backup/server_wide_switch_idle/vars.yml -- inputs for server_wide_switch_idle.yml.
+# Every key can be overridden with -e on the command line.
+
+sw_node: "1a"
+sw_dbs: [server_wide_idle_1, server_wide_idle_2]
+sw_task: server-wide-switch-idle
+
+# Never due during the test, so no backup runs and Backup.KeepIdleDatabaseLoadedBeforeBackupInMin
+# (keep an idle database loaded when its backup is due within 5 min) doesn't keep the databases loaded.
+sw_full_cron: "0 0 1 1 *"
+
+# How long to wait for both databases to go idle (unloaded).  RavenDB unloads a database after
+# Databases.MaxIdleTimeInSec (default 900 s), checked every Databases.FrequencyToCheckForIdleInSec
+# (default 60 s) -- install the lab with shorter values (see the playbook header), or a wait times
+# out ("retries exhausted" in "Wait until ... are idle").
+sw_idle_timeout_secs: 300
+
+# How long to watch the databases after each action.
+sw_watch_secs: 30
+
+# Derived -- not meant to be overridden.
+sw_base_url: "https://{{ sw_node }}.{{ ravendb_domain }}"

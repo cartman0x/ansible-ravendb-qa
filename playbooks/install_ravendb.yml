@@ -23,6 +23,8 @@
 #   custom_build         OPTIONAL. Path or URL to a custom .deb (requires
 #                        --skip-tags download).
 #   ravendb_log_mode     Logs.Mode value (default: Information).
+#   ravendb_settings     settings.json keys to set (default: none),
+#                        e.g. {"Databases.MaxIdleTimeInSec": 60}.
 #
 # Run:
 #   ansible-playbook playbooks/install_ravendb.yml
@@ -135,8 +137,8 @@
         ravendb_node_tag: "{{ inventory_hostname[-1] | upper }}"
         ravendb_self_signed_public_server_url: "https://{{ inventory_hostname }}.{{ ravendb_domain }}:443"
         ravendb_self_signed_public_server_url_tcp: "tcp://{{ inventory_hostname }}.{{ ravendb_domain }}:38888"
-        ravendb_settings_override:
-          Logs.Mode: "{{ ravendb_log_mode | default('Information') }}"
+        ravendb_settings_override: >-
+          {{ {'Logs.Mode': ravendb_log_mode | default('Information')} | combine(ravendb_settings | default({})) }}
 
     - name: Ensure /backups exists and is writable by the ravendb user
       ansible.builtin.file:
