@@ -1,0 +1,29 @@
+# scenarios/centralized-backup/concurrency_limit_waits/vars.yml -- inputs for concurrency_limit_waits.yml.
+# Every key can be overridden with -e on the command line.
+
+cl_node: "1a"
+cl_dbs: [concurrency_limit_a, concurrency_limit_b]
+cl_task: concurrency-limit
+
+# Backup.MaxNumberOfConcurrentBackups for the test (restored to the default at the end).
+cl_limit: 1
+
+# A long backup: 20k x 2 KB random documents back up to ~26 MB; to a throttled FTP server (common/ftp_server.yml).
+# ~110 s at 236000 B/s.
+cl_seed_docs: 20000
+cl_ftp_rate: 236000
+
+# Both tasks are due at the same fixed slot, at least this far away.
+cl_lead_secs: 90
+
+# B must start within this many seconds of A completing ("within seconds": a freed place wakes the runner).
+cl_follow_secs: 10
+
+# Read the status cards (Summary) this long after the slot, while the first backup runs.
+cl_summary_after_secs: 45
+
+# The startup hold set with the limit (Backup.ServerStartupGracePeriodInSec; default 300): shorter, as
+# this scenario only waits it out.  The restore removes it again.
+cl_hold_secs: 60
+
+cl_base_url: "https://{{ cl_node }}.{{ ravendb_domain }}"

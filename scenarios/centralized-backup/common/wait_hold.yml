@@ -1,0 +1,16 @@
+# scenarios/centralized-backup/common/wait_hold.yml -- task file: wait until cb_node's startup hold
+# (Backup.ServerStartupGracePeriodInSec) is over, whoever restarted it -- e.g. the previous scenario.
+# Inputs: cb_node; cb_hold_secs (default 300).
+
+- name: When did {{ cb_node }} start?
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/stats"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_hold_stats
+
+- name: Wait out the startup hold ({{ cb_hold_secs | default(300) }} s from {{ cb_hold_stats.json.StartUpTime[:19] }})
+  ansible.builtin.shell: |
+    left=$(( $(date -u -d "{{ cb_hold_stats.json.StartUpTime[:19] }}Z" +%s) + {{ cb_hold_secs | default(300) }} + 5 - $(date -u +%s) ))
+    [ "$left" -gt 0 ] && sleep "$left"; exit 0
+  changed_when: false

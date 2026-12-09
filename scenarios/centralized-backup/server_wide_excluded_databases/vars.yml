@@ -1,0 +1,15 @@
+# scenarios/centralized-backup/server_wide_excluded_databases/vars.yml -- inputs for server_wide_excluded_databases.yml.
+# Every key can be overridden with -e on the command line.
+
+ex_node: "1a"
+ex_db_a: server_wide_excluded_a
+ex_db_b: server_wide_excluded_b
+ex_task: server-wide-excluded-databases
+
+# Each slot is at least this far after the task is created or changed.
+ex_lead_secs: 90
+
+# How long after the slot the backup may take to complete (runner tick 60 s + backup).
+ex_slot_timeout_secs: 180
+
+ex_base_url: "https://{{ ex_node }}.{{ ravendb_domain }}"

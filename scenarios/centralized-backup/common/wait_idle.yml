@@ -1,0 +1,15 @@
+# scenarios/centralized-backup/common/wait_idle.yml -- task file: wait until every database in cb_dbs
+# is unloaded.  /debug/is-loaded is a server call: it doesn't load the database.
+# Inputs: cb_node, cb_dbs (list); cb_idle_timeout_secs (default 300).  The lab needs short idle
+# settings (Databases.MaxIdleTimeInSec=60, Databases.FrequencyToCheckForIdleInSec=10) or this times out.
+
+- name: Wait until {{ cb_dbs | join(', ') }} are idle (unloaded)
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/debug/is-loaded?name={{ item | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_idle
+  until: not cb_idle.json.IsLoaded
+  retries: "{{ cb_idle_timeout_secs | default(300) | int // 5 }}"
+  delay: 5
+  loop: "{{ cb_dbs }}"

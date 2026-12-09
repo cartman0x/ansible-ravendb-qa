@@ -1,0 +1,18 @@
+# scenarios/centralized-backup/common/wait_log.yml -- task file: poll a node's decision log until at
+# least cb_min entries match the filters.
+# Inputs: cb_node; cb_log_args (filters, as for read_log.yml); cb_min (default 1);
+#         cb_wait_secs (default 300).
+
+- name: Wait for {{ cb_min | default(1) }} decision log entries matching {{ cb_log_args | join(' ') }}
+  ansible.builtin.command:
+    argv: >-
+      {{ [lookup('env', 'HOME') ~ '/.ravendb_ansible/bin/python',
+          playbook_dir ~ '/../common/decision_log.py',
+          '--node-url', 'https://' ~ cb_node ~ '.' ~ ravendb_domain,
+          '--cert', cert_dir ~ '/client.pem', '--ca', cert_ca_crt] + cb_log_args }}
+  register: cb_wait_log
+  until: (cb_wait_log.stdout_lines | last | default('') | regex_search('^\d+') | int) >= cb_min | default(1) | int
+  failed_when: false
+  retries: "{{ cb_wait_secs | default(300) | int // 3 }}"
+  delay: 3
+  changed_when: false

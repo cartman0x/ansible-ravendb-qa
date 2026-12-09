@@ -1,0 +1,23 @@
+# scenarios/centralized-backup/sharded_backup_after_restart/vars.yml -- inputs for sharded_backup_after_restart.yml.
+# Every key can be overridden with -e on the command line.
+
+# Any node of the cluster; the shards go round-robin on every node (on one node, all shards share it).
+sh_node: "1a"
+sh_db: sharded_backup_after_restart
+sh_task: sharded-backup
+sh_shards: 3
+
+# Backup.MaxNumberOfConcurrentBackups during the test (step 4: shards on one node share one place).
+sh_limit: 1
+
+# The task: a full every sh_every_min minutes (the test case uses 5; shorter keeps the run short).
+sh_every_min: 2
+
+# The startup hold (Backup.ServerStartupGracePeriodInSec, default 300) and a runner pass (60 s) + slack.
+sh_hold_secs: 300
+sh_past_slot_secs: 90
+
+# Step 4: shards on the same node must start within this many seconds of each other.
+sh_together_secs: 10
+
+sh_base_url: "https://{{ sh_node }}.{{ ravendb_domain }}"

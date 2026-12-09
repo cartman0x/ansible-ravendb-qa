@@ -1,0 +1,25 @@
+# scenarios/centralized-backup/queue_order/vars.yml -- inputs for queue_order.yml.
+# Every key can be overridden with -e on the command line.
+
+qo_node: "1a"
+qo_big_db: big-data-qa
+qo_freq_db: freq-db
+qo_slot_db: slot-db
+qo_task: queue-order
+
+# Backup.MaxNumberOfConcurrentBackups for the test (restored to the default at the end).
+qo_limit: 1
+
+# big-data-qa's backup: 20k x 2 KB random documents, ~26 MB, to a throttled FTP server: ~150 s at 175 KB/s.
+qo_seed_docs: 20000
+qo_ftp_rate: 175000
+
+# Backup Now on big-data-qa this many seconds before slot-db's slot ("a minute before").
+qo_now_before_slot_secs: 50
+
+# After the first of freq-db / slot-db completes, the other must start within this.
+qo_follow_secs: 10
+
+# The startup hold set with the limit (Backup.ServerStartupGracePeriodInSec; default 300): shorter, as
+# this scenario only waits it out.  The restore removes it again.
+qo_hold_secs: 60

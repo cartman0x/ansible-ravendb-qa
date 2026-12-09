@@ -200,3 +200,10 @@
           - check.rc == 0
         fail_msg: "FAIL -- loaded after each step: {{ sw_loaded }}; backup files: {{ sw_files.stdout_lines | length }}; decision log rc {{ check.rc }} (report above)"
         success_msg: "PASS -- the switch loaded both idle databases, the edit left them idle; no backup ran"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ sw_node }}"
+        cb_teardown_dbs: "{{ sw_dbs }}"
+        cb_teardown_sw: ["{{ sw_task }}"]

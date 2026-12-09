@@ -1,0 +1,30 @@
+# scenarios/centralized-backup/common/disable_on_failure.yml -- task file, run as a handler: after a
+# FAILED run, disable the backup tasks the run made, so a database kept for inspection doesn't go on
+# backing up and take the places the next scenario counts on.  backup_task.yml (cb_made_tasks) and
+# server_wide_task.yml (cb_made_sw) record what they make; teardown.yml (after a pass) drops what it
+# deleted, so then there is nothing left to do.  Opt-in -- a notify without the handler is an error,
+# and plays outside this folder include those task files too.  Wired up in each play:
+#   force_handlers: true
+#   handlers:
+#     - name: disable backups on failure
+#       ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+#   vars:
+#     cb_disable_on_failure: true
+
+- name: Disable the database backup tasks this run made
+  ansible.builtin.uri:
+    url: "https://{{ item.node }}.{{ ravendb_domain }}/databases/{{ item.db | urlencode }}/admin/tasks/state?key={{ item.id }}&type=Backup&disable=true"
+    method: POST
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  loop: "{{ cb_made_tasks | default([]) | unique }}"
+  failed_when: false
+
+- name: Disable the server-wide backup tasks this run made (if not deleted already)
+  ansible.builtin.uri:
+    url: "https://{{ item.node }}.{{ ravendb_domain }}/admin/configuration/server-wide/state?type=Backup&name={{ item.name | urlencode }}&disable=true"
+    method: POST
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  loop: "{{ cb_made_sw | default([]) | unique }}"
+  failed_when: false

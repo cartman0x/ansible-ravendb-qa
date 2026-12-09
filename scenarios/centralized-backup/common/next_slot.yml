@@ -1,0 +1,17 @@
+# scenarios/centralized-backup/common/next_slot.yml -- task file: the next */N minute slot that is at least
+# cb_min_lead_secs away.  Inputs: cb_every_min, cb_min_lead_secs (default 60), cb_slot_after (default now; UTC).
+# Sets: cb_slot (UTC, e.g. 2026-12-06T10:05:00); cb_slot_cron (a cron for that one time, "5 10 * * *").
+
+- name: Next */{{ cb_every_min }} slot at least {{ cb_min_lead_secs | default(60) }} s away
+  ansible.builtin.shell: |
+    base=$(date -u -d "{{ (cb_slot_after | default('now'))[:19] }}{{ 'Z' if cb_slot_after is defined else '' }}" +%s)
+    p=$(( {{ cb_every_min }} * 60 )); s=$(( (base / p + 1) * p ))
+    while [ $(( s - $(date -u +%s) )) -lt {{ cb_min_lead_secs | default(60) }} ]; do s=$(( s + p )); done
+    date -u -d "@$s" +%FT%T
+  register: cb_slot_out
+  changed_when: false
+
+- name: Remember it
+  ansible.builtin.set_fact:
+    cb_slot: "{{ cb_slot_out.stdout }}"
+    cb_slot_cron: "{{ cb_slot_out.stdout[14:16] | int }} {{ cb_slot_out.stdout[11:13] | int }} * * *"

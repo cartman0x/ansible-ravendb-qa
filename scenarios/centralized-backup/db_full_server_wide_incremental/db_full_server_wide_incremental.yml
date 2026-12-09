@@ -1,0 +1,158 @@
+##################################################################################################
+# scenarios/centralized-backup/db_full_server_wide_incremental/db_full_server_wide_incremental.yml --
+# DATABASE TASK: FULL; SERVER-WIDE TASK: INCREMENTAL.  ONE node.                Qase: PW-95
+#
+# The two configurations complement each other: they don't clash or produce errors, and when both are
+# due at the same time both run (together or one after the other), neither is skipped.
+#
+# Pre-conditions: none.  The server-wide task covers only fi_db (every other database is excluded)
+# and is deleted at the end.
+#
+# Steps:
+#   1. database task: full every fi_full_every_min, no incremental, local /backups/db-task-...;
+#   2. server-wide task: incremental every fi_incr_every_min, no full, local /backups/server-wide-...;
+#   3. write a document every fi_write_interval_secs; wait fi_soak_minutes;
+#   4. check both folders (one_backup_per_slot/check_backup_files.py):
+#      - db task: a new full every fi_full_every_min, no incrementals;
+#      - server-wide: the first run is a full (an incremental needs a full to build on), then an
+#        incremental every fi_incr_every_min;
+#      - at the shared slots both ran; no failure in the decision log.
+#
+# RUN (lab already up; ../run.sh db_full_server_wide_incremental <build>)
+#   ansible-playbook scenarios/centralized-backup/db_full_server_wide_incremental/db_full_server_wide_incremental.yml
+##################################################################################################
+
+- name: DB full + server-wide incremental -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: DB full + server-wide incremental
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ fi_node }}"
+    cb_db: "{{ fi_db }}"
+    cb_sw_task: "{{ fi_sw_task }}"
+    cb_sw_dbs: ["{{ fi_db }}"]
+    checker: "{{ playbook_dir }}/../one_backup_per_slot/check_backup_files.py"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_node: "{{ fi_node }}" }
+
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that: fi_full_every_min | int % fi_incr_every_min | int == 0 and 60 % fi_full_every_min | int == 0
+
+    - name: Pick fresh folders
+      ansible.builtin.set_fact:
+        fi_db_path: "/backups/db-task-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+        fi_sw_path: "/backups/server-wide-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: 1000 }
+
+    - name: Remove the server-wide task left from an earlier run
+      ansible.builtin.include_tasks: ../common/server_wide_task.yml
+      vars: { cb_sw_state: absent }
+
+    - name: Run, always stop the writer and delete the server-wide task
+      block:
+        - name: Step 1 -- database task, full */{{ fi_full_every_min }}
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          vars: { cb_task: "{{ fi_db_task }}", cb_full_cron: "*/{{ fi_full_every_min }} * * * *", cb_local_path: "{{ fi_db_path }}" }
+
+        - name: Step 1 -- remember its first slot
+          ansible.builtin.set_fact:
+            fi_db_first: "{{ task_info.NextBackup.DateTime[:19] }}"
+
+        - name: Step 2 -- server-wide task, incremental */{{ fi_incr_every_min }}
+          ansible.builtin.include_tasks: ../common/server_wide_task.yml
+          vars: { cb_incr_cron: "*/{{ fi_incr_every_min }} * * * *", cb_local_path: "{{ fi_sw_path }}" }
+
+        - name: Step 2 -- the server-wide task on the database
+          ansible.builtin.uri:
+            url: "{{ fi_base_url }}/databases/{{ fi_db | urlencode }}/tasks"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fi_tasks
+          until: fi_tasks.json.OngoingTasks | selectattr('TaskName', 'equalto', 'Server Wide Backup, ' ~ fi_sw_task) | list | length == 1
+          retries: 15
+          delay: 2
+
+        - name: Step 2 -- remember its first slot
+          ansible.builtin.set_fact:
+            fi_sw_first: "{{ (fi_tasks.json.OngoingTasks | selectattr('TaskName', 'equalto', 'Server Wide Backup, ' ~ fi_sw_task) | first).NextBackup.DateTime[:19] }}"
+
+        - name: Step 3 -- start the writer
+          ansible.builtin.shell: |
+            mkdir -p {{ fi_work_dir }} && cd {{ fi_work_dir }}
+            nohup bash {{ playbook_dir }}/../one_backup_per_slot/writer.sh "{{ fi_base_url }}/databases/{{ fi_db | urlencode }}" fi/doc \
+              {{ fi_write_interval_secs }} {{ cert_dir }}/client.pem {{ cert_ca_crt }} > writer.log 2>&1 < /dev/null &
+            echo $! > writer.pid
+          changed_when: true
+
+        - name: Step 3 -- wait {{ fi_soak_minutes }} min from {{ fi_db_first }} (+ the last slot's window)
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars:
+            cb_until: "{{ fi_db_first }}"
+            cb_offset_secs: "{{ (fi_soak_minutes | int // fi_incr_every_min | int - 1) * fi_incr_every_min | int * 60 + fi_slot_tolerance_secs | int + 30 }}"
+
+        - name: Step 4 -- database task folder -- a full at every slot
+          ansible.builtin.shell: >-
+            set -o pipefail; docker exec {{ fi_node }} find {{ fi_db_path }} -type f -printf '%s %P\n'
+            | python3 -I {{ checker }} --first-slot {{ fi_db_first }} --slots {{ fi_soak_minutes | int // fi_full_every_min | int }}
+            --incr-every {{ fi_full_every_min }} --full-every {{ fi_full_every_min }} --tolerance-sec {{ fi_slot_tolerance_secs }}
+          args: { executable: /bin/bash }
+          register: fi_db_check
+          changed_when: false
+          failed_when: false
+
+        - name: Step 4 -- server-wide folder -- the first a full, then incrementals
+          ansible.builtin.shell: >-
+            set -o pipefail; docker exec {{ fi_node }} find {{ fi_sw_path }} -type f -printf '%s %P\n'
+            | python3 -I {{ checker }} --first-slot {{ fi_sw_first }} --slots {{ fi_soak_minutes | int // fi_incr_every_min | int }}
+            --incr-every {{ fi_incr_every_min }} --full-every 0 --tolerance-sec {{ fi_slot_tolerance_secs }} --max-incr-ratio 1
+          args: { executable: /bin/bash }
+          register: fi_sw_check
+          changed_when: false
+          failed_when: false
+
+        - name: Step 4 -- decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ fi_db }}", --category, Started, --category, Failed] }
+
+        - name: Report
+          ansible.builtin.debug:
+            msg: "{{ ['== database task ' ~ fi_db_path] + fi_db_check.stdout_lines + ['', '== server-wide ' ~ fi_sw_path] + fi_sw_check.stdout_lines }}"
+
+        - name: Verdict
+          ansible.builtin.assert:
+            that:
+              - fi_db_check.rc == 0
+              - fi_sw_check.rc == 0
+              - cb_log.Entries | selectattr('Category', 'equalto', 'Failed') | list | length == 0
+            fail_msg: "folder checks rc {{ fi_db_check.rc }} / {{ fi_sw_check.rc }}; Failed entries {{ cb_log.Entries | selectattr('Category', 'equalto', 'Failed') | list | length }} (report above)"
+            success_msg: "PASS -- the database task's fulls and the server-wide incrementals ran at every slot, side by side, no failures"
+      always:
+        - name: Stop the writer
+          ansible.builtin.shell: cd {{ fi_work_dir }} 2>/dev/null && [ -f writer.pid ] && kill -TERM "$(cat writer.pid)" 2>/dev/null; rm -f {{ fi_work_dir }}/writer.pid; true
+          changed_when: true
+
+        - name: Delete the server-wide task
+          ansible.builtin.include_tasks: ../common/server_wide_task.yml
+          vars: { cb_sw_state: absent }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ fi_node }}"
+        cb_teardown_dbs: "{{ [fi_db] }}"

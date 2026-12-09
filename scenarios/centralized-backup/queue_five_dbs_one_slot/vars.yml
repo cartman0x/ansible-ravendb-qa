@@ -1,0 +1,28 @@
+# scenarios/centralized-backup/queue_five_dbs_one_slot/vars.yml -- inputs for queue_five_dbs_one_slot.yml.
+# Every key can be overridden with -e on the command line.
+
+q3_node: "1a"
+q3_dbs: [q3-db1, q3-db2, q3-db3, q3-db4, q3-db5]
+q3_big_db: big-data-qa-q3
+q3_task: q3
+
+# Backup.MaxNumberOfConcurrentBackups for the test (restored to the default at the end).
+q3_limit: 1
+
+# The five tasks: a full */10 to one local folder.
+q3_every_min: 10
+
+# big-data-qa's FTP backup must take well over 60 s: 20k x 2 KB random documents, ~26 MB, ~200 s at 130 KB/s.
+q3_seed_docs: 20000
+q3_ftp_rate: 130000
+
+# Round 2: Backup Now on big-data-qa this many seconds before the slot (the test case: at about :48).
+q3_now_before_slot_secs: 60
+
+# A folder is stamped with the slot when its backup started within this many seconds of it
+# (Backup.BackupRunnerFrequencyInSec), else with its real start.
+q3_runner_secs: 60
+
+# The startup hold set with the limit (Backup.ServerStartupGracePeriodInSec; default 300): shorter, as
+# this scenario only waits it out.  The restore removes it again.
+q3_hold_secs: 60

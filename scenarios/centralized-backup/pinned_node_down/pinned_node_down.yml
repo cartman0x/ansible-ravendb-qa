@@ -1,0 +1,192 @@
+##################################################################################################
+# scenarios/centralized-backup/pinned_node_down/pinned_node_down.yml -- A PINNED CENTRALIZED BACKUP
+# TASK DOESN'T RUN WHILE ITS NODE IS DOWN.  3 nodes.                            Qase: PW-90
+#
+# Pinned to a node that is down, the task doesn't jump to an available node: it doesn't run at all.
+# Unpinned (mentor kept), it moves after the grace period like any task of a down node.
+#
+# Pre-conditions: a 3-node cluster; Backup.MoveToNewResponsibleNodeGracePeriodInMin=pn_grace_min
+# (set here on every node; the hold is waited out; removed again at the end).
+# NOTE: restarts RavenDB on every node -- don't run other scenarios on the cluster at the same time.
+#
+# Steps:
+#   1. pin the task to node pn_pinned;
+#   2. stop RavenDB on it;
+#   3. wait past the next slot -> no node runs it;
+#   4. unpin it (mentor still pn_pinned) -> it doesn't move at once (pn_no_move_secs);
+#   5. wait -> after the grace period another node is responsible and runs it.
+# The stopped node is started again at the end.
+#
+# RUN (lab already up; NODES=3 ../run.sh pinned_node_down <build>)
+#   ansible-playbook scenarios/centralized-backup/pinned_node_down/pinned_node_down.yml
+##################################################################################################
+
+- name: Pinned node down -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Pinned node down
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_db: "{{ pn_db }}"
+    nodes: "{{ pn_tags | map('lower') | map('regex_replace', '^', pn_node[:-1]) | list }}"
+    down: "{{ pn_node[:-1] ~ pn_pinned | lower }}"
+    live: "{{ nodes | reject('equalto', down) | list }}"
+    task_id: "{{ cb_task_ids[pn_db ~ '/' ~ pn_task] }}"
+    cron: "*/{{ pn_every_min }} * * * *"
+    resp_url: "https://{{ live[0] }}.{{ ravendb_domain }}/databases/{{ pn_db | urlencode }}/tasks"
+  tasks:
+    - name: Cluster nodes
+      ansible.builtin.uri:
+        url: "https://{{ pn_node }}.{{ ravendb_domain }}/cluster/topology"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: pn_topo
+
+    - name: Remember them -- {{ pn_pinned }} must be one of at least 3
+      ansible.builtin.set_fact:
+        pn_tags: "{{ pn_topo.json.Topology.Members.keys() | list | sort }}"
+      failed_when: pn_topo.json.Topology.Members | length < 3 or pn_pinned not in pn_topo.json.Topology.Members
+
+    - name: Grace period {{ pn_grace_min }} min on every node; restart them
+      ansible.builtin.include_tasks: ../common/server_settings.yml
+      loop: "{{ nodes }}"
+      loop_control: { loop_var: cb_node }
+      vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: "{{ pn_grace_min | int }}" } }
+
+    - name: Run, always start the stopped node and restore the setting
+      block:
+        - name: Fresh database on {{ pn_tags | join(', ') }}
+          ansible.builtin.include_tasks: ../common/fresh_db.yml
+          vars: { cb_node: "{{ pn_node }}", cb_members: "{{ pn_tags }}", cb_seed_docs: 1000 }
+
+        - name: Wait out the startup hold
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_started_at }}", cb_offset_secs: "{{ pn_hold_secs }}" }
+
+        # --- step 1 ---
+        - name: Step 1 -- the task, pinned to {{ pn_pinned }} ({{ cron }})
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          vars:
+            cb_node: "{{ pn_node }}"
+            cb_task: "{{ pn_task }}"
+            cb_full_cron: "{{ cron }}"
+            cb_local_path: /backups/pinned-node-down/
+            cb_mentor: "{{ pn_pinned }}"
+            cb_pin: true
+
+        - name: Step 1 -- {{ pn_pinned }} is responsible
+          ansible.builtin.assert:
+            that: task_info.ResponsibleNode.NodeTag == pn_pinned
+            fail_msg: "responsible: {{ task_info.ResponsibleNode.NodeTag }}"
+
+        # --- step 2 ---
+        - name: Step 2 -- stop RavenDB on {{ down }}
+          community.docker.docker_container_exec:
+            container: "{{ down }}"
+            command: systemctl stop ravendb
+
+        - name: Step 2 -- note the time
+          ansible.builtin.set_fact:
+            pn_stopped: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        # --- step 3 ---
+        - name: Step 3 -- wait past the next slot
+          ansible.builtin.pause: { seconds: "{{ pn_every_min | int * 60 + pn_past_slot_secs | int }}" }
+
+        - name: Step 3 -- decision logs of the live nodes
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          loop: "{{ live }}"
+          loop_control: { loop_var: cb_node }
+          vars:
+            cb_log_args: [--db, "{{ pn_db }}", --task-id, "{{ task_id }}", --since, "{{ pn_stopped }}", --category, Started]
+            cb_log_file: "/tmp/pinned-node-down-{{ cb_node }}.json"
+
+        - name: Step 3 -- no live node ran it
+          ansible.builtin.assert:
+            that: (lookup('file', '/tmp/pinned-node-down-' ~ item ~ '.json') | from_json).Entries | length == 0
+            fail_msg: "{{ item }} ran the pinned task while {{ pn_pinned }} was down"
+          loop: "{{ live }}"
+
+        # --- step 4 ---
+        - name: Step 4 -- unpin (mentor stays {{ pn_pinned }})
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          vars:
+            cb_node: "{{ live[0] }}"
+            cb_task: "{{ pn_task }}"
+            cb_full_cron: "{{ cron }}"
+            cb_local_path: /backups/pinned-node-down/
+            cb_mentor: "{{ pn_pinned }}"
+            cb_pin: false
+            cb_wait: false
+
+        - name: Step 4 -- note the time
+          ansible.builtin.set_fact:
+            pn_unpinned: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        - name: Step 4 -- it doesn't move at once ({{ pn_no_move_secs }} s)
+          ansible.builtin.shell: |
+            end=$(( $(date +%s) + {{ pn_no_move_secs }} ))
+            while [ "$(date +%s)" -lt "$end" ]; do
+              curl -sf --cert {{ cert_dir }}/client.pem --cacert {{ cert_ca_crt }} "{{ resp_url }}" | python3 -c '
+            import json, sys
+            t = [t for t in json.load(sys.stdin)["OngoingTasks"] if t["TaskId"] == {{ task_id }}][0]
+            print((t.get("ResponsibleNode") or {}).get("NodeTag") or "")'
+              sleep 5
+            done | sort -u
+          register: pn_early
+          changed_when: false
+          failed_when: pn_early.stdout_lines | reject('in', ['', pn_pinned]) | list | length > 0
+
+        # --- step 5 ---
+        - name: Step 5 -- wait until another node is responsible
+          ansible.builtin.uri:
+            url: "{{ resp_url }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: pn_tasks
+          vars:
+            resp: "{{ ((pn_tasks.json.OngoingTasks | selectattr('TaskId', 'equalto', task_id | int) | first).ResponsibleNode | default({}, true)).NodeTag | default('', true) }}"
+          until: resp not in ['', pn_pinned]
+          retries: "{{ (pn_grace_min | int + 3) * 6 }}"
+          delay: 10
+
+        - name: Step 5 -- the new node
+          ansible.builtin.set_fact:
+            pn_new: "{{ pn_node[:-1] ~ ((pn_tasks.json.OngoingTasks | selectattr('TaskId', 'equalto', task_id | int) | first).ResponsibleNode.NodeTag | lower) }}"
+
+        - name: Step 5 -- it runs the task
+          ansible.builtin.include_tasks: ../common/wait_log.yml
+          vars:
+            cb_node: "{{ pn_new }}"
+            cb_log_args: [--db, "{{ pn_db }}", --task-id, "{{ task_id }}", --since, "{{ pn_unpinned }}", --category, Completed]
+            cb_wait_secs: "{{ pn_every_min | int * 60 + 180 }}"
+
+        - name: Verdict
+          ansible.builtin.debug:
+            msg: "PASS -- pinned to the down node {{ pn_pinned }}, the task didn't run; unpinned, it moved to {{ pn_new }} after the grace period and ran"
+      always:
+        - name: Start RavenDB on {{ pn_pinned }} again
+          community.docker.docker_container_exec:
+            container: "{{ down }}"
+            command: systemctl start ravendb
+
+        - name: Restore the default grace period; restart every node
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          loop: "{{ nodes }}"
+          loop_control: { loop_var: cb_node }
+          vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ pn_node }}"
+        cb_teardown_dbs: "{{ [pn_db] }}"

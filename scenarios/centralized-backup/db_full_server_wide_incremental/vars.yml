@@ -1,0 +1,28 @@
+# scenarios/centralized-backup/db_full_server_wide_incremental/vars.yml -- inputs for db_full_server_wide_incremental.yml.
+# Every key can be overridden with -e on the command line.
+
+fi_node: "1a"
+fi_db: db_full_server_wide_incremental
+fi_db_task: db-task-full
+fi_sw_task: server-wide-incremental
+
+# Database task: full only, every fi_full_every_min.  Server-wide task: incremental only, every
+# fi_incr_every_min (fi_incr_every_min must divide fi_full_every_min, so the two coincide).
+fi_full_every_min: 4
+fi_incr_every_min: 2
+
+# How long to watch, counted from the database task's first slot.  The test case says 25 minutes at
+# full 10 / incremental 5; scaled down (full 4 / incremental 2 / 8 min) it sees the same things --
+# 2 shared slots, a full then incrementals -- in a third of the time.
+fi_soak_minutes: 8
+
+# One document every fi_write_interval_secs ("every couple of minutes"; an incremental with no
+# changes is skipped).
+fi_write_interval_secs: 30
+
+# A slot's file must be stamped within this many seconds after the slot (under the 2 min between
+# incrementals; the runner ticks every 60 s).
+fi_slot_tolerance_secs: 90
+
+fi_work_dir: /tmp/db-full-server-wide-incremental
+fi_base_url: "https://{{ fi_node }}.{{ ravendb_domain }}"

@@ -1,0 +1,198 @@
+##################################################################################################
+# scenarios/centralized-backup/sharded_backup_after_restart/sharded_backup_after_restart.yml -- ALL
+# SHARDS OF A SHARDED DATABASE BACK UP AFTER A SERVER RESTART.  Any cluster size.   Qase: PW-33
+#
+# Pre-conditions: a sharded database (sh_shards shards, round-robin on the cluster's nodes) with a
+# backup task; Backup.MaxNumberOfConcurrentBackups=sh_limit (set here; that restart is step 1's).
+# No Studio tab open on the database.  The limit is removed again at the end.
+# NOTE: restarts RavenDB -- don't run other scenarios on the cluster at the same time.
+#
+# Steps:
+#   1. restart the servers;
+#   2. don't touch the database; wait the hold + 2 slots -> every shard backs up on its own after the
+#      hold; each one's decision log rows carry its shard number;
+#   3. backup files and status per shard -> each shard has its own folder and its own status;
+#   4. a node holding two or more shards, limit 1 -> they start together (one place per database),
+#      still separate backups: no ConcurrentBackup wait for them.
+# Not automated here (need a second, busy node or a node to stop): 5. B's limit full -> its shard
+# waits (ConcurrentBackup); 6. Backup Now while B is full -> ConcurrentBackupsLimitReachedException;
+# 7. stop the node of a single-copy shard -> the other shards keep backing up.
+#
+# RUN (lab already up; NODES=3 ../run.sh sharded_backup_after_restart <build>; on one node all shards share A)
+#   ansible-playbook scenarios/centralized-backup/sharded_backup_after_restart/sharded_backup_after_restart.yml
+##################################################################################################
+
+- name: Sharded backup after restart -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Sharded backup after restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_db: "{{ sh_db }}"
+    nodes: "{{ sh_tags | map('lower') | map('regex_replace', '^', sh_node[:-1]) | list }}"
+  tasks:
+    - name: Cluster nodes
+      ansible.builtin.uri:
+        url: "{{ sh_base_url }}/cluster/topology"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: sh_topo
+
+    - name: Remember them
+      ansible.builtin.set_fact:
+        sh_tags: "{{ sh_topo.json.Topology.Members.keys() | list | sort }}"
+        sh_path: "/backups/sharded-backup-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Fresh sharded database ({{ sh_shards }} shards on {{ sh_tags | join(', ') }})
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_node: "{{ sh_node }}", cb_members: "{{ sh_tags }}", cb_shards: "{{ sh_shards }}", cb_seed_docs: 3000 }
+
+    - name: Create the task (full */{{ sh_every_min }})
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_node: "{{ sh_node }}"
+        cb_task: "{{ sh_task }}"
+        cb_full_cron: "*/{{ sh_every_min }} * * * *"
+        cb_local_path: "{{ sh_path }}"
+        cb_wait: false
+
+    - name: Which node holds which shard
+      ansible.builtin.uri:
+        url: "{{ sh_base_url }}/admin/databases?name={{ sh_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: sh_record
+
+    - name: Remember it (shard -> node tag)
+      ansible.builtin.set_fact:
+        sh_placement: "{{ dict(sh_record.json.Sharding.Shards | dict2items | map(attribute='key') | zip(sh_record.json.Sharding.Shards | dict2items | map(attribute='value.Members') | map('first'))) }}"
+
+    - name: Run, always restore the limit
+      block:
+        # --- step 1 ---
+        - name: Step 1 -- limit {{ sh_limit }}, restart every node
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          loop: "{{ nodes }}"
+          loop_control: { loop_var: cb_node }
+          vars: { cb_settings: { Backup.MaxNumberOfConcurrentBackups: "{{ sh_limit | int }}" } }
+
+        # --- step 2 ---
+        - name: Step 2 -- the second slot after the hold
+          ansible.builtin.include_tasks: ../common/next_slot.yml
+          vars:
+            cb_every_min: "{{ sh_every_min }}"
+            cb_min_lead_secs: 0
+            cb_slot_after: "{{ lookup('pipe', 'date -u -d \"' ~ cb_started_at ~ 'Z + ' ~ (sh_hold_secs | int + sh_every_min | int * 60) ~ ' sec\" +%FT%T') }}"
+
+        - name: Step 2 -- wait until it has passed
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: "{{ sh_past_slot_secs }}" }
+
+        - name: Step 2 -- decision log of every node
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          loop: "{{ nodes }}"
+          loop_control: { loop_var: cb_node }
+          vars:
+            cb_log_args: [--db, "{{ sh_db }}", --since, "{{ cb_started_at }}"]
+            cb_log_file: "/tmp/sharded-backup-{{ cb_node }}.json"
+
+        - name: Step 2 -- gather the entries
+          ansible.builtin.set_fact:
+            sh_entries: "{{ sh_entries | default([]) + (lookup('file', '/tmp/sharded-backup-' ~ item ~ '.json') | from_json).Entries }}"
+          loop: "{{ nodes }}"
+
+        - name: Step 2 -- every shard started after the hold, at least twice, and was never refused a place
+          vars:
+            # the first node restarted ends its hold first
+            hold_end: "{{ lookup('pipe', 'date -u -d \"' ~ cb_started_all | min ~ 'Z + ' ~ sh_hold_secs ~ ' sec\" +%FT%T') }}"
+            started: "{{ sh_entries | selectattr('Category', 'equalto', 'Started') | list }}"
+          ansible.builtin.assert:
+            that:
+              - started | selectattr('FirstTime', '<', hold_end) | list | length == 0
+              - range(sh_shards | int) | map('string') | reject('in', started | map(attribute='Shard') | map('string') | list) | list | length == 0
+              - started | map(attribute='Shard') | map('string') | list | length >= 2 * sh_shards | int
+              - sh_entries | selectattr('Detail', 'equalto', 'ConcurrentBackup') | list | length == 0
+            fail_msg: "Started (shard, time): {{ started | map(attribute='Shard') | zip(started | map(attribute='FirstTime')) | list }}; hold ended {{ hold_end }} (logs above)"
+
+        # --- step 3 ---
+        - name: Step 3 -- status per shard
+          ansible.builtin.uri:
+            url: "{{ sh_base_url }}/periodic-backup/status?name={{ sh_db | urlencode }}&taskId={{ cb_task_ids[sh_db ~ '/' ~ sh_task] }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: sh_status
+
+        - name: Step 3 -- backup folders per node
+          ansible.builtin.shell: >-
+            docker exec {{ item }} find {{ sh_path }} -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true
+          loop: "{{ nodes }}"
+          register: sh_dirs
+          changed_when: false
+
+        - name: Step 3 -- a status and a folder per shard
+          vars:
+            statuses: "{{ sh_status.json.Statuses | default({}) }}"
+            dirs: "{{ sh_dirs.results | map(attribute='stdout_lines') | flatten }}"
+          ansible.builtin.assert:
+            that:
+              - sh_status.json.IsSharded
+              - statuses.keys() | list | sort == range(sh_shards | int) | map('string') | list
+              - statuses.values() | map(attribute='LastFullBackupInternal') | select('none') | list | length == 0
+              - range(sh_shards | int) | map('string') | map('regex_replace', '^', sh_db ~ '$') | reject('in', dirs | join(' ')) | list | length == 0
+            fail_msg: "statuses {{ statuses.keys() | list }}; folders {{ dirs }}"
+
+        # --- step 4 ---
+        - name: Step 4 -- shards on the same node started together (per slot)
+          vars:
+            started: "{{ sh_entries | selectattr('Category', 'equalto', 'Started') | list }}"
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json, datetime as dt, collections
+            started = json.loads(r'''{{ started | to_json }}''')
+            placement = json.loads(r'''{{ sh_placement | to_json }}''')
+            by_node = collections.defaultdict(list)
+            for shard, tag in placement.items(): by_node[tag].append(shard)
+            bad = []
+            for tag, shards in by_node.items():
+                if len(shards) < 2: continue
+                # group the starts into runner passes: a new pass after a 30 s gap
+                times = sorted(dt.datetime.fromisoformat(e["FirstTime"][:19]) for e in started if str(e["Shard"]) in shards)
+                slots = {}
+                for t in times:
+                    if not slots or (t - max(slots[max(slots)])).total_seconds() > 30:
+                        slots[t] = []
+                    slots[max(slots)].append(t)
+                for slot, times in sorted(slots.items()):
+                    spread = (max(times) - min(times)).total_seconds()
+                    print("node %s shards %s slot %s: %d started, spread %ds" % (tag, shards, slot, len(times), spread))
+                    if len(times) != len(shards) or spread > {{ sh_together_secs }}: bad.append(slot)
+            print("BAD" if bad else "OK")
+            PY
+          register: sh_together
+          changed_when: false
+          failed_when: sh_together.stdout_lines[-1] != 'OK'
+
+        - name: Verdict
+          ansible.builtin.debug:
+            msg: "PASS -- every shard backed up on its own after the hold; shards sharing a node ran together under limit {{ sh_limit }}"
+      always:
+        - name: Restore the default limit; restart every node
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          loop: "{{ nodes }}"
+          loop_control: { loop_var: cb_node }
+          vars: { cb_settings: { Backup.MaxNumberOfConcurrentBackups: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ sh_node }}"
+        cb_teardown_dbs: "{{ [sh_db] }}"

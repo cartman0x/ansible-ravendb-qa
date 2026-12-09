@@ -1,0 +1,185 @@
+##################################################################################################
+# scenarios/centralized-backup/disabled_database_no_backup/disabled_database_no_backup.yml -- A
+# DISABLED DATABASE DOES NOT ATTEMPT BACKUPS.  ONE node.                        Qase: PW-31
+#
+# Known bug 04: DatabaseDisabledException, an error status and an alert at every slot (or tick).
+#
+# Pre-conditions: a backup task with a short cron (dx_cron).  The lab installed with short idle
+# settings for step 3:
+#   -e '{"ravendb_settings": {"Databases.MaxIdleTimeInSec": 60, "Databases.FrequencyToCheckForIdleInSec": 10}}'
+# NOTE: step 4 restarts RavenDB -- don't run other scenarios on the node at the same time.
+#
+# Steps:
+#   1. disable the database itself (POST /admin/databases/disable), not the task;
+#   2. wait dx_slots slots -> no Started, no Failed; Waiting "The database is disabled.";
+#   3. enable it, move the task to a fixed slot, let it go idle, disable it -> nothing at the slot,
+#      and it isn't loaded;
+#   4. restart the server -> the database comes up disabled; nothing runs after the startup hold.
+# The database is enabled again at the end.
+#
+# RUN (lab already up; ../run.sh disabled_database_no_backup <build> -e '{"ravendb_settings": ...}')
+#   ansible-playbook scenarios/centralized-backup/disabled_database_no_backup/disabled_database_no_backup.yml
+##################################################################################################
+
+- name: Disabled database -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Disabled database
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ dx_node }}"
+    cb_db: "{{ dx_db }}"
+    cb_dbs: ["{{ dx_db }}"]
+    cb_idle_timeout_secs: "{{ dx_idle_timeout_secs }}"
+    no_run: "{{ cb_log.Entries | selectattr('Category', 'in', ['Started', 'Completed', 'Failed']) | list | length == 0 }}"
+    disabled_logged: "{{ cb_log.Entries | selectattr('Reason', 'search', 'database is disabled') | list | length > 0 }}"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_hold_secs: "{{ dx_hold_secs }}" }
+
+    - name: Pick a fresh backup folder
+      ansible.builtin.set_fact:
+        dx_path: "/backups/disabled-database-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: 1000 }
+
+    - name: Create the task ({{ dx_cron }}) -- it may run once before step 1
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars: { cb_task: "{{ dx_task }}", cb_full_cron: "{{ dx_cron }}", cb_local_path: "{{ dx_path }}" }
+
+    - name: Run, always enable the database again
+      block:
+        # --- steps 1, 2 ---
+        - name: Step 1 -- disable the database
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/admin/databases/disable"
+            method: POST
+            body_format: json
+            body: { DatabaseNames: ["{{ dx_db }}"] }
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+
+        - name: Step 1 -- note the time
+          ansible.builtin.set_fact:
+            dx_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        - name: Step 2 -- wait {{ dx_slots }} slots
+          ansible.builtin.pause: { seconds: "{{ dx_slots | int * 60 + dx_past_slot_secs | int }}" }
+
+        - name: Step 2 -- decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ dx_db }}", --since, "{{ dx_since }}"] }
+
+        - name: Step 2 -- nothing ran or failed; 'The database is disabled.' logged
+          ansible.builtin.assert:
+            that: [no_run, disabled_logged]
+            fail_msg: "a backup was attempted, or no 'database is disabled' entry (log above)"
+
+        # --- step 3 ---
+        - name: Step 3 -- enable the database
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/admin/databases/enable"
+            method: POST
+            body_format: json
+            body: { DatabaseNames: ["{{ dx_db }}"] }
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+
+        - name: Step 3 -- the slot
+          ansible.builtin.include_tasks: ../common/next_slot.yml
+          vars: { cb_every_min: 1, cb_min_lead_secs: "{{ dx_lead_secs }}" }
+
+        - name: Step 3 -- move the task to {{ cb_slot }} UTC
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          vars:
+            cb_task: "{{ dx_task }}"
+            cb_full_cron: "{{ cb_slot_cron }}"
+            cb_local_path: "{{ dx_path }}"
+
+        - name: Step 3 -- wait until the database is idle
+          ansible.builtin.include_tasks: ../common/wait_idle.yml
+
+        - name: Step 3 -- disable it
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/admin/databases/disable"
+            method: POST
+            body_format: json
+            body: { DatabaseNames: ["{{ dx_db }}"] }
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+
+        - name: Step 3 -- note the time
+          ansible.builtin.set_fact:
+            dx_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        - name: Step 3 -- wait past the slot
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: "{{ dx_past_slot_secs }}" }
+
+        - name: Step 3 -- decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ dx_db }}", --since, "{{ dx_since }}"] }
+
+        - name: Step 3 -- is it loaded?
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/debug/is-loaded?name={{ dx_db | urlencode }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: dx_loaded
+
+        - name: Step 3 -- nothing ran or failed; not loaded
+          ansible.builtin.assert:
+            that: [no_run, not dx_loaded.json.IsLoaded]
+            fail_msg: "loaded={{ dx_loaded.json.IsLoaded }} (log above)"
+
+        # --- step 4 ---
+        - name: Step 4 -- restart the server, wait out the hold
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars: { cb_settings: {}, cb_skip_hold: true, cb_hold_secs: "{{ dx_hold_secs }}" }
+
+        - name: Step 4 -- one runner pass after the hold
+          ansible.builtin.pause: { seconds: "{{ dx_past_slot_secs }}" }
+
+        - name: Step 4 -- the database record
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/admin/databases?name={{ dx_db | urlencode }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: dx_record
+
+        - name: Step 4 -- decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ dx_db }}", --since, "{{ cb_started_at }}"] }
+
+        - name: Verdict
+          ansible.builtin.assert:
+            that: [dx_record.json.Disabled, no_run]
+            fail_msg: "after the restart: Disabled={{ dx_record.json.Disabled }} (log above)"
+            success_msg: "PASS -- a disabled database: no backup attempt, no failure, through slots, idle and a restart"
+      always:
+        - name: Enable the database again
+          ansible.builtin.uri:
+            url: "{{ dx_base_url }}/admin/databases/enable"
+            method: POST
+            body_format: json
+            body: { DatabaseNames: ["{{ dx_db }}"] }
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ dx_node }}"
+        cb_teardown_dbs: "{{ [dx_db] }}"

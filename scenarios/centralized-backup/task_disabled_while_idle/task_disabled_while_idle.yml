@@ -1,0 +1,117 @@
+##################################################################################################
+# scenarios/centralized-backup/task_disabled_while_idle/task_disabled_while_idle.yml -- A TASK
+# DISABLED WHILE THE DATABASE IS IDLE DOES NOT RUN.  ONE node.                  Qase: PW-24
+#
+# Known bug 07: the task ran with the old configuration.
+#
+# Pre-conditions:
+#   - the lab installed with short idle settings, or the idle wait times out:
+#       -e '{"ravendb_settings": {"Databases.MaxIdleTimeInSec": 60, "Databases.FrequencyToCheckForIdleInSec": 10}}'
+#   - a backup task with a slot td_lead_secs away; no Studio tab open on the database.
+#
+# Steps:
+#   1. wait until the database is idle;
+#   2. disable the task (Studio's switch: POST /databases/<db>/admin/tasks/state) -> it shows Disabled
+#      (this wakes the database: reported, not checked);
+#   3. wait td_past_slot_secs past the slot -> no backup file, no Started, the log shows Waiting
+#      "The task is disabled.".
+#
+# RUN (lab already up; ../run.sh task_disabled_while_idle <build> -e '{"ravendb_settings": ...}')
+#   ansible-playbook scenarios/centralized-backup/task_disabled_while_idle/task_disabled_while_idle.yml
+##################################################################################################
+
+- name: Task disabled while idle -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Task disabled while idle
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ td_node }}"
+    cb_db: "{{ td_db }}"
+    cb_dbs: ["{{ td_db }}"]
+    cb_idle_timeout_secs: "{{ td_idle_timeout_secs }}"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_node: "{{ td_node }}" }
+
+    - name: Pick a fresh backup folder
+      ansible.builtin.set_fact:
+        td_path: "/backups/task-disabled-while-idle-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: 1000 }
+
+    - name: The slot
+      ansible.builtin.include_tasks: ../common/next_slot.yml
+      vars: { cb_every_min: 1, cb_min_lead_secs: "{{ td_lead_secs }}" }
+
+    - name: Create the task (full at {{ cb_slot }} UTC)
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_task: "{{ td_task }}"
+        cb_full_cron: "{{ cb_slot_cron }}"
+        cb_local_path: "{{ td_path }}"
+
+    - name: Step 1 -- wait until the database is idle
+      ansible.builtin.include_tasks: ../common/wait_idle.yml
+
+    - name: Step 2 -- disable the task
+      ansible.builtin.uri:
+        url: "{{ td_base_url }}/databases/{{ td_db | urlencode }}/admin/tasks/state?key={{ task_info.TaskId }}&type=Backup&disable=true"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Step 2 -- was the database woken up? (reported)
+      ansible.builtin.uri:
+        url: "{{ td_base_url }}/debug/is-loaded?name={{ td_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: td_loaded
+
+    - name: Step 2 -- the task shows Disabled
+      ansible.builtin.uri:
+        url: "{{ td_base_url }}/databases/{{ td_db | urlencode }}/tasks"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: td_tasks
+      failed_when: (td_tasks.json.OngoingTasks | selectattr('TaskId', 'equalto', task_info.TaskId) | first).TaskState != 'Disabled'
+
+    - name: Step 3 -- wait {{ td_past_slot_secs }} s past the slot
+      ansible.builtin.include_tasks: ../common/sleep_until.yml
+      vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: "{{ td_past_slot_secs }}" }
+
+    - name: Step 3 -- backup files
+      ansible.builtin.shell: docker exec {{ td_node }} find {{ td_path }} -type f 2>/dev/null || true
+      register: td_files
+      changed_when: false
+
+    - name: Step 3 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ td_db }}", --task-id, "{{ task_info.TaskId }}"] }
+
+    - name: Verdict
+      ansible.builtin.assert:
+        that:
+          - td_files.stdout_lines | length == 0
+          - cb_log.Entries | selectattr('Category', 'in', ['Started', 'Completed', 'Failed']) | list | length == 0
+          - cb_log.Entries | selectattr('Reason', 'equalto', 'The task is disabled.') | list | length > 0
+        fail_msg: "backup files {{ td_files.stdout_lines }} (log above)"
+        success_msg: "PASS -- nothing ran past {{ cb_slot }}; 'The task is disabled.' logged (disabling woke the database: {{ td_loaded.json.IsLoaded }})"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ td_node }}"
+        cb_teardown_dbs: "{{ [td_db] }}"

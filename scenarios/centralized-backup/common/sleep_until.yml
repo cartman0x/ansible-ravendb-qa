@@ -1,0 +1,8 @@
+# scenarios/centralized-backup/common/sleep_until.yml -- task file: sleep until a UTC time.
+# Inputs: cb_until (e.g. 2026-12-06T10:05:00), cb_offset_secs (default 0, added to it).
+
+- name: Sleep until {{ cb_until }} UTC {{ '%+d' | format(cb_offset_secs | default(0) | int) }} s
+  ansible.builtin.shell: |
+    left=$(( $(date -u -d "{{ cb_until[:19] }}Z" +%s) + {{ cb_offset_secs | default(0) | int }} - $(date -u +%s) ))
+    [ "$left" -gt 0 ] && sleep "$left"; date -u +%FT%T
+  changed_when: false

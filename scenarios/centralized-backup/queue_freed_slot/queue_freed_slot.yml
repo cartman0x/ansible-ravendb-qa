@@ -1,0 +1,88 @@
+##################################################################################################
+# scenarios/centralized-backup/queue_freed_slot/queue_freed_slot.yml -- QUEUE 2: A FREED PLACE IS
+# USED IMMEDIATELY.  ONE node.                                                   Qase: PW-98
+#
+# Pre-conditions: limit qf_limit (Backup.MaxNumberOfConcurrentBackups, set here: settings.json +
+# restart, the hold waited out; removed again at the end); the server has been up a while; database A
+# with a long backup (a throttled FTP destination), database B with regular data (local).
+# NOTE: restarts RavenDB twice -- don't run other scenarios on the node at the same time.
+#
+# Steps (per round in qf_rounds):
+#   1. Backup Now on A's task, qf_lead s before B's slot (the test case: 00:23 vs 00:25);
+#   2. at its slot B is due and refused (Waiting · ConcurrentBackup);
+#   3. wait for A to finish;
+#   4. B's Started is within qf_ok_secs of A's Completed.  ~30 s is a bug in the wake-up mechanism,
+#      ~60 s is a bug: it waited for the next regular pass.
+# Two rounds with different leads (the test case: "repeat with B on a different minute"): one good
+# round could be lucky timing, e.g. A finishing right before a regular pass.
+#
+# RUN (lab already up; ../run.sh queue_freed_slot <build>)
+#   ansible-playbook scenarios/centralized-backup/queue_freed_slot/queue_freed_slot.yml
+##################################################################################################
+
+- name: Queue 2 -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Queue 2 -- a freed place is used immediately
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ qf_node }}"
+  tasks:
+    - name: Throttled FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: ftp-queue-freed, cb_ftp_rate: "{{ qf_ftp_rate }}" }
+
+    - name: Fresh databases
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      loop: ["{{ qf_big_db }}", "{{ qf_small_db }}"]
+      loop_control: { loop_var: cb_db }
+      vars: { cb_seed_docs: "{{ qf_seed_docs if cb_db == qf_big_db else 1000 }}", cb_seed_pad_bytes: 2000, cb_seed_random: "{{ cb_db == qf_big_db }}" }
+
+    - name: A's task -- to FTP, never due (Backup Now only)
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars: { cb_db: "{{ qf_big_db }}", cb_task: "{{ qf_task }}", cb_full_cron: "0 0 1 1 *", cb_ftp_url: "ftp://ftp-queue-freed:21/big" }
+
+    - name: Run, always restore the limit
+      block:
+        - name: Limit {{ qf_limit }}; restart; wait out the hold
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars:
+            cb_settings: { Backup.MaxNumberOfConcurrentBackups: "{{ qf_limit | int }}", Backup.ServerStartupGracePeriodInSec: "{{ qf_hold_secs | int }}" }
+            cb_skip_hold: true
+            cb_hold_secs: "{{ qf_hold_secs }}"
+
+        - name: Rounds
+          ansible.builtin.include_tasks: round.yml
+          loop: "{{ qf_rounds }}"
+          loop_control: { loop_var: qf_lead }
+
+        - name: Verdict
+          ansible.builtin.assert:
+            that:
+              - qf_results | rejectattr('b_refused') | list | length == 0
+              - qf_results | map(attribute='gap') | max <= qf_ok_secs | int
+              - qf_results | map(attribute='gap') | min >= 0
+            fail_msg: >-
+              {{ qf_results }} -- B must be refused at its slot and start within {{ qf_ok_secs }} s of A completing
+              (~30 s: the freed place didn't wake the runner; ~60 s: it waited for the next regular pass)
+            success_msg: "PASS -- B started {{ qf_results | map(attribute='gap') | list }} s after A completed"
+      always:
+        - name: Restore the default limit; restart
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars: { cb_settings: { Backup.MaxNumberOfConcurrentBackups: null, Backup.ServerStartupGracePeriodInSec: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ qf_node }}"
+        cb_teardown_dbs: "{{ [qf_big_db, qf_small_db] }}"
+        cb_teardown_ftp: [ftp-queue-freed]

@@ -1,0 +1,47 @@
+# scenarios/centralized-backup/queue_freed_slot/round.yml -- task file: one round of queue_freed_slot.
+# Input: qf_lead (seconds between Backup Now on the big database and the small one's slot).
+
+- name: Round (lead {{ qf_lead }} s) -- the small database's slot
+  ansible.builtin.include_tasks: ../common/next_slot.yml
+  vars: { cb_every_min: 1, cb_min_lead_secs: "{{ qf_lead | int + 30 }}" }
+
+- name: Round -- the small database's task at {{ cb_slot }} UTC
+  ansible.builtin.include_tasks: ../common/backup_task.yml
+  vars:
+    cb_db: "{{ qf_small_db }}"
+    cb_task: "{{ qf_task }}"
+    cb_full_cron: "{{ cb_slot_cron }}"
+    cb_local_path: /backups/queue-freed-slot/
+
+- name: Round -- sleep until {{ qf_lead }} s before it
+  ansible.builtin.include_tasks: ../common/sleep_until.yml
+  vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: "{{ -(qf_lead | int) }}" }
+
+- name: Round -- Backup Now on the big database (it takes the place)
+  ansible.builtin.include_tasks: ../common/backup_now.yml
+  vars: { cb_db: "{{ qf_big_db }}", cb_task_id: "{{ cb_task_ids[qf_big_db ~ '/' ~ qf_task] }}" }
+
+- name: Round -- wait until the small one completed
+  ansible.builtin.include_tasks: ../common/wait_log.yml
+  vars:
+    cb_log_args: [--db, "{{ qf_small_db }}", --since, "{{ cb_slot }}", --category, Completed]
+    cb_wait_secs: 600
+
+- name: Round -- decision log
+  ansible.builtin.include_tasks: ../common/read_log.yml
+  vars: { cb_log_args: [--db, "{{ qf_big_db }}", --db, "{{ qf_small_db }}", --since, "{{ cb_slot }}"] }
+
+- name: Round -- A's Completed, B's refusal and Started
+  vars:
+    a_done: "{{ (cb_log.Entries | selectattr('Database', 'equalto', qf_big_db) | selectattr('Category', 'equalto', 'Completed') | first).FirstTime[:19] }}"
+    b_start: "{{ (cb_log.Entries | selectattr('Database', 'equalto', qf_small_db) | selectattr('Category', 'equalto', 'Started') | first).FirstTime[:19] }}"
+  ansible.builtin.set_fact:
+    qf_results: >-
+      {{ qf_results | default([]) + [{
+           'lead': qf_lead | int, 'slot': cb_slot, 'a_completed': a_done, 'b_started': b_start,
+           'b_refused': cb_log.Entries | selectattr('Database', 'equalto', qf_small_db) | selectattr('Detail', 'equalto', 'ConcurrentBackup') | list | length > 0,
+           'gap': ((b_start | to_datetime('%Y-%m-%dT%H:%M:%S')) - (a_done | to_datetime('%Y-%m-%dT%H:%M:%S'))).total_seconds() }] }}
+
+- name: Round -- result
+  ansible.builtin.debug:
+    msg: "{{ qf_results[-1] }}"

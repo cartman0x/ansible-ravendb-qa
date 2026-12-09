@@ -1,0 +1,71 @@
+# scenarios/centralized-backup/common/server_wide_task.yml -- task file: create/update or delete a
+# server-wide backup task that covers ONLY the databases in cb_sw_dbs (every other database on the
+# node is excluded).  Server calls only: it never loads a database (unlike schedule_backup.yml, which
+# waits on /databases/<db>/tasks).
+# Inputs: cb_node, cb_sw_task; cb_sw_state (present | absent, default present);
+#         present: cb_sw_dbs, cb_full_cron; cb_incr_cron (default none), cb_local_path.
+
+- name: Read the server-wide task {{ cb_sw_task }} and the node's databases
+  when: cb_sw_state | default('present') == 'present'
+  block:
+    - name: Existing task
+      ansible.builtin.uri:
+        url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/configuration/server-wide/tasks?type=Backup&name={{ cb_sw_task | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: cb_sw_before
+
+    - name: Databases
+      ansible.builtin.uri:
+        url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases?namesOnly=true&pageSize=10000"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: cb_sw_all
+
+    - name: Create or update {{ cb_sw_task }} for {{ cb_sw_dbs | join(', ') }}
+      vars:
+        existing: "{{ cb_sw_before.json.Results | selectattr('Name', 'equalto', cb_sw_task) | first | default({}) }}"
+      ansible.builtin.uri:
+        url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/configuration/server-wide/backup"
+        method: PUT
+        body_format: json
+        body:
+          TaskId: "{{ existing.TaskId | default(0) | int }}"
+          Name: "{{ cb_sw_task }}"
+          BackupType: Backup
+          Disabled: false
+          FullBackupFrequency: "{{ cb_full_cron | default(none) }}"
+          IncrementalBackupFrequency: "{{ cb_incr_cron | default(none) }}"
+          ExcludedDatabases: "{{ cb_sw_all.json.Databases | map('regex_replace', '[$].*', '') | unique | reject('in', cb_sw_dbs) | list }}"
+          LocalSettings: { Disabled: false, FolderPath: "{{ cb_local_path }}" }
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        status_code: [200, 201]
+
+    - name: Remember it (disable_on_failure.yml disables it if the run fails)
+      ansible.builtin.set_fact:
+        cb_made_sw: "{{ cb_made_sw | default([]) + [{'node': cb_node, 'name': cb_sw_task}] }}"
+
+    - name: Arm disable_on_failure.yml (plays that set cb_disable_on_failure define its handler)
+      when: cb_disable_on_failure | default(false) | bool
+      ansible.builtin.debug: { msg: "server-wide {{ cb_sw_task }} is disabled if the run fails" }
+      changed_when: true
+      notify: disable backups on failure
+
+- name: Does {{ cb_sw_task }} exist?
+  when: cb_sw_state | default('present') == 'absent'
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/configuration/server-wide/tasks?type=Backup&name={{ cb_sw_task | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_sw_exists
+
+# Deleting a task that doesn't exist answers 500, so only an existing one is deleted.
+- name: Delete the server-wide task {{ cb_sw_task }}
+  when: cb_sw_state | default('present') == 'absent' and cb_sw_exists.json.Results | selectattr('Name', 'equalto', cb_sw_task) | list | length > 0
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/configuration/server-wide/task?type=Backup&name={{ cb_sw_task | urlencode }}"
+    method: DELETE
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 204]

@@ -1,0 +1,12 @@
+# scenarios/centralized-backup/ftp_destination/write_doc.yml -- task file: write one document, so the next
+# incremental has something to back up (an incremental with no changes is skipped).
+
+- name: Write a document
+  ansible.builtin.uri:
+    url: "{{ fp_base_url }}/databases/{{ fp_db | urlencode }}/docs?id=ftp/{{ lookup('pipe', 'date +%s%N') }}"
+    method: PUT
+    body_format: json
+    body: { at: "{{ lookup('pipe', 'date -u +%FT%T') }}", "@metadata": { "@collection": "FtpLoad" } }
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: 201

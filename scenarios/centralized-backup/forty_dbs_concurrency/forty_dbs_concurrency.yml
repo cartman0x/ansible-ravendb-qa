@@ -1,0 +1,202 @@
+##################################################################################################
+# scenarios/centralized-backup/forty_dbs_concurrency/forty_dbs_concurrency.yml -- MANY DATABASES DUE
+# AT ONCE UNDER A CONCURRENCY LIMIT.  ONE node.                                  Qase: PW-96
+#
+# When fd_count databases are due at the same moment, no more than fd_limit back up together, the rest
+# wait and start as soon as a place frees, and every database is backed up exactly once.
+#
+# Pre-conditions: Backup.MaxNumberOfConcurrentBackups=fd_limit (set here: settings.json + restart, the
+# startup hold waited out; removed again at the end); fd_count databases whose backups take ~10-20 s
+# (a throttled FTP destination), each with the same task, full */fd_every_min.
+# NOTE: restarts RavenDB twice -- don't run other scenarios on the node at the same time.
+#
+# Steps:
+#   1. nothing runs before the slot           -> the Running card shows 0/fd_limit;
+#   2. at the slot (T0)                       -> fd_limit start, the rest Waiting · ConcurrentBackup;
+#   3. watch the run                          -> never more than fd_limit at once; each completion
+#                                                starts the next within fd_follow_secs;
+#   4. delay of the last start and the total  -> printed (about fd_count / fd_limit rounds);
+#   5. folders and log per database           -> each backed up exactly once; on-time ones stamped with
+#                                                the slot, late ones with their real start;
+#   6. next backup of every database          -> the next */fd_every_min slot.
+#   7. (by hand) run it again on v7.2.7: `../run.sh forty_dbs_concurrency 7.2.7` -- 7.2 has no decision
+#      log, so the log checks are skipped there; compare the printed "delay of the last one" and "total".
+#
+# RUN (lab already up; ../run.sh forty_dbs_concurrency <build>)
+#   ansible-playbook scenarios/centralized-backup/forty_dbs_concurrency/forty_dbs_concurrency.yml
+##################################################################################################
+
+- name: Forty databases -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Forty databases
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ fd_node }}"
+    dbs: "{{ range(1, fd_count | int + 1) | map('string') | map('regex_replace', '^(.)$', '0\\1') | map('regex_replace', '^', fd_db_prefix) | list }}"
+    work: /tmp/forty-dbs-concurrency
+  tasks:
+    - name: Build version
+      ansible.builtin.uri:
+        url: "{{ fd_base_url }}/build/version"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: fd_version
+
+    # A plain GET of the WebSocket route answers 500 where it exists; an unknown route answers 400.
+    - name: Does this build have the decision log?
+      ansible.builtin.uri:
+        url: "{{ fd_base_url }}/admin/periodic-backup/decision-log/watch"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+        status_code: [200, 400, 404, 500]
+      register: fd_probe
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        fd_has_log: "{{ fd_probe.status not in [400, 404] }}"
+
+    - name: Throttled FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: ftp-forty, cb_ftp_rate: "{{ fd_ftp_rate }}" }
+
+    - name: Fresh databases
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      loop: "{{ dbs }}"
+      loop_control: { loop_var: cb_db }
+      vars: { cb_seed_docs: "{{ fd_seed_docs }}", cb_seed_pad_bytes: "{{ fd_seed_pad_bytes }}", cb_seed_random: true }
+
+    - name: Run, always restore the limit
+      block:
+        - name: Limit {{ fd_limit }}; restart; wait out the hold
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars:
+            cb_settings: { Backup.MaxNumberOfConcurrentBackups: "{{ fd_limit | int }}", Backup.ServerStartupGracePeriodInSec: "{{ fd_hold_secs | int }}" }
+            cb_skip_hold: true
+            cb_hold_secs: "{{ fd_hold_secs }}"
+
+        - name: The same task on every database (full */{{ fd_every_min }})
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          loop: "{{ dbs }}"
+          loop_control: { loop_var: cb_db }
+          vars:
+            cb_task: "{{ fd_task }}"
+            cb_full_cron: "*/{{ fd_every_min }} * * * *"
+            cb_ftp_url: "ftp://ftp-forty:21/{{ cb_db }}"
+            cb_wait: false
+
+        # After the tasks exist: creating 40 of them takes a while.
+        - name: The slot (T0)
+          ansible.builtin.include_tasks: ../common/next_slot.yml
+          vars: { cb_every_min: "{{ fd_every_min }}", cb_min_lead_secs: "{{ fd_lead_secs }}" }
+
+        # --- step 1 ---
+        - name: Step 1 -- 10 s before T0 nothing runs
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: -10 }
+
+        - name: Step 1 -- the Running card
+          when: fd_has_log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--category, Started, --since, "{{ cb_slot }}"] }
+
+        - name: Step 1 -- 0/{{ fd_limit }}
+          when: fd_has_log
+          ansible.builtin.assert:
+            that: cb_log.Summary.Running.DatabasesBackingUp == 0 and cb_log.Summary.Running.Max == fd_limit | int
+            fail_msg: "running before the slot: {{ cb_log.Summary.Running | to_json }}"
+
+        # --- steps 2, 3 ---
+        - name: Steps 2, 3 -- wait until every database has a backup for T0
+          ansible.builtin.uri:
+            url: "{{ fd_base_url }}/periodic-backup/status?name={{ item | urlencode }}&taskId={{ cb_task_ids[item ~ '/' ~ fd_task] }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fd_status
+          until: (fd_status.json.Status.LastFullBackupInternal | default('', true))[:19] >= cb_slot
+          retries: "{{ fd_run_timeout_secs | int // 10 }}"
+          delay: 10
+          loop: "{{ dbs }}"
+          failed_when: false
+
+        - name: Steps 2, 3 -- a moment for the last statuses
+          ansible.builtin.pause: { seconds: 30 }
+
+        - name: Step 5 -- statuses again (final durations)
+          ansible.builtin.uri:
+            url: "{{ fd_base_url }}/periodic-backup/status?name={{ item | urlencode }}&taskId={{ cb_task_ids[item ~ '/' ~ fd_task] }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fd_status
+          loop: "{{ dbs }}"
+
+        - name: Step 5 -- decision log
+          when: fd_has_log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars:
+            cb_log_args: "{{ dbs | map('regex_replace', '^', '--db=') | list + ['--since', cb_slot] }}"
+            cb_log_file: "{{ work }}-log.json"
+
+        - name: Steps 3-5 -- folders per database; check
+          ansible.builtin.shell: |
+            set -e
+            cat > {{ work }}-statuses.json <<'J'
+            {{ dict(dbs | zip(fd_status.results | map(attribute='json.Status'))) | to_json }}
+            J
+            docker exec ftp-forty find /ftp/ravenqa -mindepth 2 -maxdepth 2 -type d | python3 -I -c '
+            import collections, json, sys
+            d = collections.defaultdict(list)
+            for line in sys.stdin:
+                _, _, _, db, folder = line.strip().split("/")
+                d[db].append(folder)
+            json.dump(d, open(sys.argv[1], "w"))' {{ work }}-folders.json
+            python3 -I {{ playbook_dir }}/check_forty.py --slot {{ cb_slot }} --limit {{ fd_limit }} \
+              --statuses {{ work }}-statuses.json --folders {{ work }}-folders.json \
+              --follow-secs {{ fd_follow_secs }} {{ ('--log ' ~ work ~ '-log.json') if fd_has_log else '' }}
+          register: fd_check
+          changed_when: false
+          failed_when: false
+
+        - name: Report
+          ansible.builtin.debug:
+            msg: "{{ ['build ' ~ fd_version.json.FullVersion ~ ', T0 ' ~ cb_slot ~ ' UTC, limit ' ~ fd_limit] + fd_check.stdout_lines }}"
+
+        # --- step 6 ---
+        - name: Step 6 -- next backup of every database
+          ansible.builtin.uri:
+            url: "{{ fd_base_url }}/databases/{{ item | urlencode }}/tasks"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fd_tasks
+          loop: "{{ dbs }}"
+
+        - name: Verdict
+          vars:
+            next_slot: "{{ lookup('pipe', 'date -u -d \"' ~ cb_slot ~ 'Z + ' ~ fd_every_min ~ ' min\" +%FT%T') }}"
+            nexts: "{{ fd_tasks.results | map(attribute='json.OngoingTasks') | map('selectattr', 'TaskName', 'equalto', fd_task) | map('first') | map(attribute='NextBackup.DateTime') | map('truncate', 19, true, '') | list }}"
+          ansible.builtin.assert:
+            that:
+              - fd_check.rc == 0
+              - nexts | unique == [next_slot]
+            fail_msg: "check rc {{ fd_check.rc }} (report above); next backups {{ nexts | unique }} (want {{ next_slot }})"
+            success_msg: "PASS -- {{ fd_count }} databases, limit {{ fd_limit }}: each backed up once, never more than {{ fd_limit }} at once, all next at {{ next_slot }}"
+      always:
+        - name: Restore the default limit; restart
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars: { cb_settings: { Backup.MaxNumberOfConcurrentBackups: null, Backup.ServerStartupGracePeriodInSec: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ fd_node }}"
+        cb_teardown_dbs: "{{ dbs }}"
+        cb_teardown_ftp: [ftp-forty]

@@ -1,0 +1,49 @@
+# scenarios/centralized-backup/common/teardown.yml -- task file, the last task of every scenario: delete
+# what the scenario made, so its schedules do not take backup slots from the next scenario.  Ansible
+# stops a play at the first failed task, so this runs only after a pass: a failed run keeps its state.
+# Inputs: cb_node,
+#   cb_teardown_dbs (databases, hard delete), cb_teardown_ftp (FTP containers, default []),
+#   cb_teardown_sw (server-wide backup tasks, default []).
+
+- name: Delete the server-wide tasks
+  ansible.builtin.include_tasks: server_wide_task.yml
+  loop: "{{ cb_teardown_sw | default([]) }}"
+  loop_control: { loop_var: cb_sw_task }
+  vars: { cb_sw_state: absent }
+
+- name: Delete the databases (hard delete)
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/databases"
+    method: DELETE
+    body_format: json
+    body: { DatabaseNames: "{{ cb_teardown_dbs }}", HardDelete: true }
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 204, 404]
+
+- name: Wait until they are gone
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/databases?name={{ item | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 404]
+  register: cb_gone
+  until: cb_gone.status == 404
+  retries: 30
+  delay: 2
+  loop: "{{ cb_teardown_dbs }}"
+
+- name: Remove the FTP containers
+  community.docker.docker_container:
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ cb_teardown_ftp | default([]) }}"
+
+- name: Nothing deleted here is left for disable_on_failure.yml
+  ansible.builtin.set_fact:
+    cb_made_tasks: "{{ cb_made_tasks | default([]) | rejectattr('db', 'in', cb_teardown_dbs) | list }}"
+    cb_made_sw: "{{ cb_made_sw | default([]) | rejectattr('name', 'in', cb_teardown_sw | default([])) | list }}"
+
+- name: Torn down
+  ansible.builtin.debug:
+    msg: "deleted {{ cb_teardown_dbs }}{{ (', server-wide ' ~ cb_teardown_sw) if cb_teardown_sw | default([]) else '' }}{{ (', removed ' ~ cb_teardown_ftp) if cb_teardown_ftp | default([]) else '' }}"

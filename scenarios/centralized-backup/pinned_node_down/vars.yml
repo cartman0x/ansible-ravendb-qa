@@ -1,0 +1,24 @@
+# scenarios/centralized-backup/pinned_node_down/vars.yml -- inputs for pinned_node_down.yml.
+# Every key can be overridden with -e on the command line.
+
+# Any node of a 3-node cluster (NODES=3 ../run.sh ...); the database is placed on every node.
+pn_node: "1a"
+pn_db: pinned_node_down
+pn_task: pinned-backup
+# The node the task is pinned to.
+pn_pinned: C
+
+# The task: "something short like 3 minutes".
+pn_every_min: 3
+
+# Backup.MoveToNewResponsibleNodeGracePeriodInMin during the test (default 30; set on every node here,
+# removed again at the end).  Must exceed one period + pn_past_slot_secs + pn_no_move_secs (counted
+# from the stop), or the task moves inside the "doesn't move at once" window.
+pn_grace_min: 8
+
+# After unpinning: the task must NOT move within pn_no_move_secs, and must move (and run) within
+# pn_grace_min + 4 min.
+pn_no_move_secs: 60
+
+pn_past_slot_secs: 90
+pn_hold_secs: 300

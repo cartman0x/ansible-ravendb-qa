@@ -1,0 +1,17 @@
+# scenarios/centralized-backup/ftp_destination/vars.yml -- inputs for ftp_destination.yml.
+# Every key can be overridden with -e on the command line.
+
+fp_node: "1a"
+fp_db: ftp_destination
+fp_task: ftp-backup
+# The FTP server container on the lab network (common/ftp_server.yml); user/password ravenqa.
+fp_ftp: ftp-destination
+
+# The test case uses full */10, incremental */5; shorter keeps the run short (one slot per step).
+fp_full_every_min: 4
+fp_incr_every_min: 2
+
+# A slot's outcome must show up within this long (one period + a runner tick + slack).
+fp_slot_wait_secs: "{{ fp_incr_every_min | int * 60 + 120 }}"
+
+fp_base_url: "https://{{ fp_node }}.{{ ravendb_domain }}"
