@@ -1,0 +1,122 @@
+##################################################################################################
+# scenarios/centralized-backup/second_backup_now_rejected/second_backup_now_rejected.yml -- A SECOND
+# BACKUP NOW WHILE THE FIRST IS STARTING IS REJECTED.  ONE node.               Qase: PW-27
+#
+# Known bug 05: the second call was silently dropped (accepted, but nothing ran).
+#
+# Pre-conditions: a database with data and a backup task (never due on its own) to a throttled FTP
+# server, so the first backup is still running when the second call comes.
+#
+# Steps:
+#   1. send two Backup Now calls for the same task sn_gap_ms apart -> the second returns an error, or
+#      its operation fails, with "already running" / "already starting" (BackupAlreadyRunningException);
+#   2. check the folder and the decision log -> exactly one backup ran (one file, one Started).
+#
+# RUN (lab already up; ../run.sh second_backup_now_rejected <build>)
+#   ansible-playbook scenarios/centralized-backup/second_backup_now_rejected/second_backup_now_rejected.yml
+##################################################################################################
+
+- name: Second Backup Now rejected -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Second Backup Now rejected
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ sn_node }}"
+    cb_db: "{{ sn_db }}"
+  tasks:
+    - name: Throttled FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: ftp-second-backup-now, cb_ftp_rate: "{{ sn_ftp_rate }}" }
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: "{{ sn_seed_docs }}", cb_seed_pad_bytes: 2000, cb_seed_random: true }
+
+    - name: Create the task (never due on its own)
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_task: "{{ sn_task }}"
+        cb_full_cron: "0 0 1 1 *"
+        cb_ftp_url: ftp://ftp-second-backup-now:21/backups
+
+    - name: Step 1 -- two Backup Now calls {{ sn_gap_ms }} ms apart
+      ansible.builtin.shell: |
+        url="{{ sn_base_url }}/databases/{{ sn_db | urlencode }}/admin/backup/database?taskId={{ task_info.TaskId }}"
+        call() { curl -s -o "$1.body" -w '%{http_code}' -X POST --cert {{ cert_dir }}/client.pem --cacert {{ cert_ca_crt }} "$url" > "$1.code"; }
+        cd "$(mktemp -d)"; date -u +%FT%T > since
+        call first & sleep {{ '%.3f' | format(sn_gap_ms | int / 1000) }}; call second; wait
+        python3 -c 'import json,sys
+        out = {"since": open("since").read().strip()}
+        for n in ("first", "second"):
+            body = open(n + ".body").read()
+            try: body = json.loads(body)
+            except ValueError: pass
+            out[n] = {"code": int(open(n + ".code").read()), "body": body}
+        print(json.dumps(out))'
+      register: sn_calls
+      changed_when: true
+
+    # Separate TLS handshakes: the call sent second may be served first.  "first" = the one accepted.
+    - name: Step 1 -- the calls (accepted one first)
+      ansible.builtin.set_fact:
+        sn: >-
+          {{ raw if raw.first.code == 200 or raw.second.code != 200
+             else raw | combine({'first': raw.second, 'second': raw.first}) }}
+      vars:
+        raw: "{{ sn_calls.stdout | from_json }}"
+
+    - name: Step 1 -- wait for the first backup
+      ansible.builtin.include_tasks: ../common/wait_operation.yml
+      vars: { cb_op_id: "{{ sn.first.body.OperationId }}" }
+
+    - name: Step 1 -- the second call's operation, if it got one
+      when: sn.second.code == 200
+      ansible.builtin.include_tasks: ../common/wait_operation.yml
+      vars: { cb_op_id: "{{ sn.second.body.OperationId }}" }
+
+    - name: Step 2 -- backup files
+      ansible.builtin.shell: docker exec ftp-second-backup-now find /ftp/ravenqa/backups -type f -name '*.ravendb-*-backup'
+      register: sn_files
+      changed_when: false
+
+    - name: Step 2 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ sn_db }}", --task-id, "{{ task_info.TaskId }}", --since, "{{ sn.since }}"] }
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "first:  HTTP {{ sn.first.code }} {{ sn.first.body }}"
+          - "second: HTTP {{ sn.second.code }} {{ (sn.second.body.Message | default(sn.second.body)) if sn.second.code != 200 else sn.second.body }}"
+          - "second's operation: {{ (cb_op.Status ~ ' ' ~ (cb_op.Result.Message | default(''))) if sn.second.code == 200 else 'n/a' }}"
+          - "files: {{ sn_files.stdout_lines }}"
+
+    - name: Verdict
+      vars:
+        rejected_text: "{{ (sn.second.body | string) if sn.second.code != 200 else (cb_op.Result.Message | default('') ~ cb_op.Result.Error | default('')) }}"
+      ansible.builtin.assert:
+        that:
+          - sn.first.code == 200
+          - sn.second.code != 200 or cb_op.Status == 'Faulted'
+          - rejected_text is search('already (running|starting)|BackupAlreadyRunning')
+          - sn_files.stdout_lines | length == 1
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Started') | list | length == 1
+        fail_msg: "the second call was not rejected with 'already running', or not exactly one backup ran (report above)"
+        success_msg: "PASS -- the second Backup Now was rejected; exactly one backup ran"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ sn_node }}"
+        cb_teardown_dbs: "{{ [sn_db] }}"
+        cb_teardown_ftp: [ftp-second-backup-now]

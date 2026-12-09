@@ -1,0 +1,139 @@
+##################################################################################################
+# scenarios/centralized-backup/disable_delete_running_task/disable_delete_running_task.yml --
+# DISABLE OR DELETE A TASK WHILE ITS BACKUP IS RUNNING.  ONE node.              Qase: PW-30
+#
+# Pre-conditions: a database whose backups run long (a throttled FTP destination stands in for the
+# test case's large database); tasks every dd_every_min minutes.
+#
+# Steps:
+#   1. let a scheduled backup start; dd_run_secs later disable the task -> it is cancelled: Cancelled,
+#      detail 'disabled' ("The task was disabled while its backup was running.");
+#   2. wait past the next slot -> no further run;
+#   3. a second task: let a scheduled backup start; delete the task -> Cancelled, detail 'task-deleted';
+#      no further run; nothing left in its FTP folder.
+#
+# RUN (lab already up; ../run.sh disable_delete_running_task <build>)
+#   ansible-playbook scenarios/centralized-backup/disable_delete_running_task/disable_delete_running_task.yml
+##################################################################################################
+
+- name: Disable or delete a running task -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Disable or delete a running task
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ dd_node }}"
+    cb_db: "{{ dd_db }}"
+    cron: "*/{{ dd_every_min }} * * * *"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_node: "{{ dd_node }}" }
+
+    - name: Throttled FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: ftp-disable-delete, cb_ftp_rate: "{{ dd_ftp_rate }}" }
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: "{{ dd_seed_docs }}", cb_seed_pad_bytes: 2000, cb_seed_random: true }
+
+    # --- steps 1, 2: disable ---
+    - name: Step 1 -- create the task ({{ cron }})
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars: { cb_task: "{{ dd_task_disable }}", cb_full_cron: "{{ cron }}", cb_ftp_url: "ftp://ftp-disable-delete:21/disable" }
+
+    - name: Step 1 -- wait until its backup starts
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars:
+        cb_log_args: [--db, "{{ dd_db }}", --task-id, "{{ task_info.TaskId }}", --category, Started]
+        cb_wait_secs: "{{ dd_every_min | int * 60 + 90 }}"
+
+    - name: Step 1 -- let it run {{ dd_run_secs }} s
+      ansible.builtin.pause: { seconds: "{{ dd_run_secs }}" }
+
+    - name: Step 1 -- disable the task
+      ansible.builtin.uri:
+        url: "{{ dd_base_url }}/databases/{{ dd_db | urlencode }}/admin/tasks/state?key={{ task_info.TaskId }}&type=Backup&disable=true"
+        method: POST
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Remember the disabled task
+      ansible.builtin.set_fact:
+        dd_disabled_id: "{{ task_info.TaskId }}"
+
+    - name: Step 2 -- wait past the next slot
+      ansible.builtin.pause: { seconds: "{{ dd_every_min | int * 60 + dd_past_slot_secs | int }}" }
+
+    - name: Steps 1, 2 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ dd_db }}", --task-id, "{{ dd_disabled_id }}"] }
+
+    - name: Steps 1, 2 -- cancelled as disabled; nothing else ran
+      ansible.builtin.assert:
+        that:
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Started') | list | length == 1
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Completed') | list | length == 0
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Cancelled') | selectattr('Detail', 'equalto', 'disabled') | list | length == 1
+        fail_msg: "want one Started, no Completed, one Cancelled/disabled (log above)"
+        success_msg: "disable: the running backup was cancelled, no further run"
+
+    # --- step 3: delete ---
+    - name: Step 3 -- create a second task ({{ cron }})
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars: { cb_task: "{{ dd_task_delete }}", cb_full_cron: "{{ cron }}", cb_ftp_url: "ftp://ftp-disable-delete:21/delete" }
+
+    - name: Step 3 -- wait until its backup starts
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars:
+        cb_log_args: [--db, "{{ dd_db }}", --task-id, "{{ task_info.TaskId }}", --category, Started]
+        cb_wait_secs: "{{ dd_every_min | int * 60 + 90 }}"
+
+    - name: Step 3 -- let it run {{ dd_run_secs }} s
+      ansible.builtin.pause: { seconds: "{{ dd_run_secs }}" }
+
+    - name: Step 3 -- delete the task
+      ansible.builtin.uri:
+        url: "{{ dd_base_url }}/databases/{{ dd_db | urlencode }}/admin/tasks?id={{ task_info.TaskId }}&type=Backup&taskName={{ dd_task_delete | urlencode }}"
+        method: DELETE
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+
+    - name: Step 3 -- wait past the next slot
+      ansible.builtin.pause: { seconds: "{{ dd_every_min | int * 60 + dd_past_slot_secs | int }}" }
+
+    - name: Step 3 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ dd_db }}", --task-id, "{{ task_info.TaskId }}"] }
+
+    - name: Step 3 -- files left in the deleted task's FTP folder
+      ansible.builtin.shell: docker exec ftp-disable-delete find /ftp/ravenqa/delete -type f 2>/dev/null || true
+      register: dd_left
+      changed_when: false
+
+    - name: Verdict
+      ansible.builtin.assert:
+        that:
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Started') | list | length == 1
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Completed') | list | length == 0
+          - cb_log.Entries | selectattr('Category', 'equalto', 'Cancelled') | selectattr('Detail', 'equalto', 'task-deleted') | list | length == 1
+          - dd_left.stdout_lines | length == 0
+        fail_msg: "want one Started, no Completed, one Cancelled/task-deleted, no files left; files: {{ dd_left.stdout_lines }} (log above)"
+        success_msg: "PASS -- disable and delete both cancelled the running backup; no further runs; nothing left behind"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ dd_node }}"
+        cb_teardown_dbs: "{{ [dd_db] }}"
+        cb_teardown_ftp: [ftp-disable-delete]

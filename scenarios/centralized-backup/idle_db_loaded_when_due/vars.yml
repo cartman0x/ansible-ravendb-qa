@@ -1,0 +1,25 @@
+# scenarios/centralized-backup/idle_db_loaded_when_due/vars.yml -- inputs for idle_db_loaded_when_due.yml.
+# Every key can be overridden with -e on the command line.
+
+il_node: "1a"
+il_db: idle_db_loaded_when_due
+il_task: idle-db-loaded
+
+# Each slot is a fixed time (cron "M H * * *") at least this far away, so the database can go idle
+# first: Backup.KeepIdleDatabaseLoadedBeforeBackupInMin (default 5) keeps a database loaded when its
+# backup is due within 5 min, so a */5 cron would never let it unload.
+il_lead_secs: 480
+
+# Step 4: the edited schedule.
+il_edit_cron: "*/10 * * * *"
+
+# How long after a slot the backup may take to show up (runner tick 60 s + load + backup).
+il_slot_timeout_secs: 180
+
+# Step 5: the incremental runs at minute il_incr_minute of every 10 (not on a */10 full slot);
+# how long after the checked slot the database must stay unloaded.
+il_incr_minute: 5
+il_stay_idle_secs: 90
+
+il_idle_timeout_secs: 300
+il_base_url: "https://{{ il_node }}.{{ ravendb_domain }}"

@@ -1,0 +1,16 @@
+# scenarios/centralized-backup/common/backup_now.yml -- task file: "Backup Now" on a periodic backup
+# task (POST /databases/<db>/admin/backup/database?taskId=).  Doesn't wait for it.
+# Inputs: cb_node, cb_db, cb_task_id; cb_full (default true).
+# Sets: cb_now = the response ({ResponsibleNode, OperationId}).
+
+- name: Backup Now -- {{ cb_db }} task {{ cb_task_id }}
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases/{{ cb_db | urlencode }}/admin/backup/database?taskId={{ cb_task_id }}&isFullBackup={{ cb_full | default(true) | bool | lower }}"
+    method: POST
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_now_resp
+
+- name: Remember the operation
+  ansible.builtin.set_fact:
+    cb_now: "{{ cb_now_resp.json }}"

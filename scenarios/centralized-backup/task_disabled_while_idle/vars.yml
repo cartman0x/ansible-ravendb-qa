@@ -1,0 +1,16 @@
+# scenarios/centralized-backup/task_disabled_while_idle/vars.yml -- inputs for task_disabled_while_idle.yml.
+# Every key can be overridden with -e on the command line.
+
+td_node: "1a"
+td_db: task_disabled_while_idle
+td_task: task-disabled-while-idle
+
+# The slot is a fixed time (cron "M H * * *") this far away, so the database can go idle first
+# (Backup.KeepIdleDatabaseLoadedBeforeBackupInMin, default 5, keeps it loaded within 5 min of a backup).
+td_lead_secs: 480
+
+# How long past the slot to keep watching for a run (runner tick 60 s + slack).
+td_past_slot_secs: 150
+
+td_idle_timeout_secs: 300
+td_base_url: "https://{{ td_node }}.{{ ravendb_domain }}"

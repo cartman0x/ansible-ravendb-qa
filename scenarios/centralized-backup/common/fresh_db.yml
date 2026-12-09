@@ -1,0 +1,65 @@
+# scenarios/centralized-backup/common/fresh_db.yml -- task file: delete a database (and its files) if it
+# exists, create it again and seed it.  Loopable, unlike toolbox/db/{delete,create}_database.yml.
+# Inputs: cb_node (any cluster node), cb_db;
+#         cb_members (default [node tag of cb_node]): nodes that hold it (or the shards, round-robin);
+#         cb_shards (default 0 = not sharded): number of shards;
+#         cb_seed_docs (default 0), cb_seed_pad_bytes (default 1024): scripts/revisions_loader.py;
+#         cb_seed_random (default false): incompressible pads, so a backup is as big as the data
+#         (a "long backup" here = a big upload to a throttled FTP server, see ftp_server.yml).
+
+- name: Delete {{ cb_db }} if it exists (hard delete)
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/databases"
+    method: DELETE
+    body_format: json
+    body: { DatabaseNames: ["{{ cb_db }}"], HardDelete: true }
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 204, 404]
+
+- name: Wait until {{ cb_db }} is gone
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/databases?name={{ cb_db | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 404]
+  register: cb_gone
+  until: cb_gone.status == 404
+  retries: 30
+  delay: 2
+
+- name: Place the shards round-robin on the members
+  ansible.builtin.set_fact:
+    cb_shard_map: >-
+      {{ dict(range(cb_shards | default(0) | int) | map('string')
+              | zip(range(cb_shards | default(0) | int)
+                    | map('extract', cb_members | default([cb_node[-1] | upper]) * 26)
+                    | map('community.general.dict_kv', 'Members') | map('community.general.dict_kv', 'Topology'))) }}
+
+- name: Create {{ cb_db }}{{ (' with ' ~ cb_shards ~ ' shards') if cb_shards | default(0) | int > 0 else '' }}
+  vars:
+    members: "{{ cb_members | default([cb_node[-1] | upper]) }}"
+    sharded: "{{ cb_shards | default(0) | int > 0 }}"
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/databases?name={{ cb_db | urlencode }}&replicationFactor={{ 1 if sharded else members | length }}"
+    method: PUT
+    body_format: json
+    body: >-
+      {{ {'DatabaseName': cb_db, 'Settings': {}}
+         | combine({'Sharding': {'Orchestrator': {'Topology': {'Members': members}}, 'Shards': cb_shard_map}}
+                   if sharded else {'Topology': {'Members': members}}) }}
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 201]
+
+- name: Seed {{ cb_db }} with {{ cb_seed_docs | default(0) }} documents
+  when: cb_seed_docs | default(0) | int > 0
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', playbook_dir ~ '/../../../scripts/revisions_loader.py',
+          '--target=' ~ cb_node, '--domain=' ~ ravendb_domain,
+          '--cert=' ~ cert_dir ~ '/client.pem', '--ca=' ~ cert_ca_crt,
+          '--db=' ~ cb_db, '--collection=Seed', '--id-prefix=seed',
+          '--docs=' ~ cb_seed_docs, '--revs=1', '--pad-bytes=' ~ cb_seed_pad_bytes | default(1024)]
+         + (['--random-pad'] if cb_seed_random | default(false) | bool else []) }}
+  changed_when: true

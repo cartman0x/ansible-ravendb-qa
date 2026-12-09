@@ -1,0 +1,76 @@
+# scenarios/centralized-backup/common/backup_task.yml -- task file: create or update (matched by name) a
+# database backup task with a local and/or an FTP destination.  Loopable, and it doesn't wait on
+# /databases/<db>/tasks the way toolbox/backup/schedule_backup.yml does (unless cb_wait, default true).
+# Inputs: cb_node, cb_db, cb_task, cb_full_cron;
+#         cb_incr_cron (default none), cb_local_path (default none = no local destination),
+#         cb_ftp_url (default none, e.g. ftp://ftp:21/backups), cb_ftp_user/cb_ftp_pass (default ravenqa),
+#         cb_backup_type (Backup | Snapshot, default Backup), cb_mentor (default none), cb_pin (default false), cb_disabled (default false),
+#         cb_task_id (default 0 = look it up by name; give it to skip the lookup -- it loads the database).
+# Sets: cb_task_ids[cb_db ~ '/' ~ cb_task] = TaskId; task_info = the task as /tasks shows it (if cb_wait).
+
+- name: Look up {{ cb_task }} on {{ cb_db }}
+  when: cb_task_id | default(0) | int == 0
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases/{{ cb_db | urlencode }}/tasks"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_tasks
+
+- name: Create or update {{ cb_task }} on {{ cb_db }}
+  vars:
+    existing: "{{ cb_task_id | default(0) | int or ((cb_tasks.json.OngoingTasks | selectattr('TaskType', 'equalto', 'Backup')
+                  | selectattr('TaskName', 'equalto', cb_task) | first | default({})).TaskId | default(0)) }}"
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases/{{ cb_db | urlencode }}/admin/periodic-backup"
+    method: POST
+    body_format: json
+    body:
+      TaskId: "{{ existing | int }}"
+      Name: "{{ cb_task }}"
+      BackupType: "{{ cb_backup_type | default('Backup') }}"
+      Disabled: "{{ cb_disabled | default(false) | bool }}"
+      FullBackupFrequency: "{{ cb_full_cron }}"
+      IncrementalBackupFrequency: "{{ cb_incr_cron | default(none) }}"
+      MentorNode: "{{ cb_mentor | default(none, true) }}"
+      PinToMentorNode: "{{ cb_pin | default(false) | bool }}"
+      LocalSettings:
+        Disabled: "{{ cb_local_path | default(none) is none }}"
+        FolderPath: "{{ cb_local_path | default(none) }}"
+      FtpSettings:
+        Disabled: "{{ cb_ftp_url | default(none) is none }}"
+        Url: "{{ cb_ftp_url | default(none) }}"
+        UserName: "{{ cb_ftp_user | default('ravenqa') }}"
+        Password: "{{ cb_ftp_pass | default('ravenqa') }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+    status_code: [200, 201]
+  register: cb_saved
+
+- name: Remember its TaskId (disable_on_failure.yml disables it if the run fails)
+  ansible.builtin.set_fact:
+    cb_task_ids: "{{ cb_task_ids | default({}) | combine({cb_db ~ '/' ~ cb_task: cb_saved.json.TaskId}) }}"
+    cb_made_tasks: "{{ cb_made_tasks | default([]) + [{'node': cb_node, 'db': cb_db, 'id': cb_saved.json.TaskId}] }}"
+
+- name: Arm disable_on_failure.yml (plays that set cb_disable_on_failure define its handler)
+  when: cb_disable_on_failure | default(false) | bool
+  ansible.builtin.debug: { msg: "{{ cb_db }}/{{ cb_task }} is disabled if the run fails" }
+  changed_when: true
+  notify: disable backups on failure
+
+- name: Wait until it has a responsible node
+  when: cb_wait | default(true) | bool
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases/{{ cb_db | urlencode }}/tasks"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_after
+  vars:
+    mine: "{{ cb_after.json.OngoingTasks | selectattr('TaskId', 'equalto', cb_saved.json.TaskId) | first | default({}) }}"
+  until: (mine.ResponsibleNode | default({}, true)).NodeTag | default('', true) | length > 0
+  retries: 15
+  delay: 2
+
+- name: Remember the task's state
+  when: cb_wait | default(true) | bool
+  ansible.builtin.set_fact:
+    task_info: "{{ cb_after.json.OngoingTasks | selectattr('TaskId', 'equalto', cb_saved.json.TaskId) | first }}"

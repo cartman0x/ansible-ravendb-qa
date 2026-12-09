@@ -1,0 +1,170 @@
+##################################################################################################
+# scenarios/centralized-backup/ftp_destination/ftp_destination.yml -- BACKUP TASK TO FTP.  ONE node.
+#                                                                                Qase: PW-94
+# The runner backs up to FTP on schedule, a failure shows up correctly, and backups recover once the
+# FTP server is back -- without a manual action.
+#
+# Pre-conditions: an FTP server on the lab network (started here: container fp_ftp, common/ftp_server.yml).
+#
+# Steps:
+#   1. task fp_task: full */fp_full_every_min, incremental */fp_incr_every_min, pinned to A;
+#   2. FTP destination ftp://<fp_ftp>:21/backups, ravenqa/ravenqa; "Test credentials" -> success;
+#   3. write a document, wait for the slot -> Started then Completed;
+#   4. the FTP server holds <time>.ravendb-<db>-A-backup/ with a .ravendb-full-backup file;
+#   5. stop the FTP server, write a document, wait for the slot -> Failed;
+#   6. start it again, write a document -> the next slot completes, no manual action;
+#   7. a wrong password, write a document -> the slot fails and the status shows the error.
+#
+# RUN (lab already up; ../run.sh ftp_destination <build>)
+#   ansible-playbook scenarios/centralized-backup/ftp_destination/ftp_destination.yml
+##################################################################################################
+
+- name: FTP destination -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: FTP destination
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ fp_node }}"
+    cb_db: "{{ fp_db }}"
+    task: &task
+      cb_task: "{{ fp_task }}"
+      cb_full_cron: "*/{{ fp_full_every_min }} * * * *"
+      cb_incr_cron: "*/{{ fp_incr_every_min }} * * * *"
+      cb_ftp_url: "ftp://{{ fp_ftp }}:21/backups"
+      cb_mentor: A
+      cb_pin: true
+    log_args: [--db, "{{ fp_db }}", --task, "{{ fp_task }}", --since, "{{ fp_since }}"]
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_node: "{{ fp_node }}" }
+
+    - name: FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: "{{ fp_ftp }}" }
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: 1000 }
+
+    # --- steps 1, 2 ---
+    - name: Step 2 -- Test credentials
+      ansible.builtin.uri:
+        url: "{{ fp_base_url }}/studio-tasks/periodic-backup/test-credentials?type=FTP"
+        method: POST
+        body_format: json
+        body: { Url: "ftp://{{ fp_ftp }}:21/backups", UserName: ravenqa, Password: ravenqa }
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: fp_test
+      failed_when: not fp_test.json.Success
+
+    - name: Step 1 -- create the task
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars: *task
+
+    # --- step 3 ---
+    - name: Step 3 -- note the time
+      ansible.builtin.set_fact:
+        fp_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+    - name: Step 3 -- write a document
+      ansible.builtin.include_tasks: write_doc.yml
+
+    - name: Step 3 -- wait for a Completed
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars: { cb_log_args: "{{ log_args + ['--category', 'Completed'] }}", cb_wait_secs: "{{ fp_slot_wait_secs }}" }
+
+    # --- step 4 ---
+    - name: Step 4 -- files on the FTP server
+      ansible.builtin.shell: docker exec {{ fp_ftp }} find /ftp/ravenqa/backups -type f
+      register: fp_files
+      changed_when: false
+      failed_when: fp_files.stdout_lines | select('search', '[.]ravendb-' ~ fp_db ~ '-A-backup/[^/]+[.]ravendb-full-backup$') | list | length == 0
+
+    # --- step 5 ---
+    - name: Step 5 -- stop the FTP server
+      community.docker.docker_container:
+        name: "{{ fp_ftp }}"
+        state: stopped
+
+    - name: Step 5 -- note the time
+      ansible.builtin.set_fact:
+        fp_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+    - name: Step 5 -- write a document
+      ansible.builtin.include_tasks: write_doc.yml
+
+    - name: Step 5 -- wait for a Failed
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars: { cb_log_args: "{{ log_args + ['--category', 'Failed'] }}", cb_wait_secs: "{{ fp_slot_wait_secs }}" }
+
+    # --- step 6 ---
+    - name: Step 6 -- start the FTP server again
+      community.docker.docker_container:
+        name: "{{ fp_ftp }}"
+        state: started
+
+    - name: Step 6 -- note the time
+      ansible.builtin.set_fact:
+        fp_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+    - name: Step 6 -- write a document
+      ansible.builtin.include_tasks: write_doc.yml
+
+    - name: Step 6 -- wait for a Completed
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars: { cb_log_args: "{{ log_args + ['--category', 'Completed'] }}", cb_wait_secs: "{{ fp_slot_wait_secs }}" }
+
+    # --- step 7 ---
+    - name: Step 7 -- a wrong password
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        <<: *task
+        cb_ftp_pass: wrong-password
+
+    - name: Step 7 -- note the time
+      ansible.builtin.set_fact:
+        fp_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+    - name: Step 7 -- write a document
+      ansible.builtin.include_tasks: write_doc.yml
+
+    - name: Step 7 -- wait for a Failed
+      ansible.builtin.include_tasks: ../common/wait_log.yml
+      vars: { cb_log_args: "{{ log_args + ['--category', 'Failed'] }}", cb_wait_secs: "{{ fp_slot_wait_secs }}" }
+
+    - name: Step 7 -- the status shows the error
+      ansible.builtin.uri:
+        url: "{{ fp_base_url }}/periodic-backup/status?name={{ fp_db | urlencode }}&taskId={{ task_info.TaskId }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: fp_status
+      failed_when: (fp_status.json.Status.Error | default({}, true)).Exception | default('', true) | length == 0
+
+    - name: Decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ fp_db }}", --task, "{{ fp_task }}"] }
+
+    - name: Verdict
+      ansible.builtin.debug:
+        msg:
+          - "PASS -- backed up to FTP, failed while it was down, recovered on its own, failed with a wrong password"
+          - "wrong password error: {{ fp_status.json.Status.Error.Exception | truncate(200) }}"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ fp_node }}"
+        cb_teardown_dbs: "{{ [fp_db] }}"
+        cb_teardown_ftp: ["{{ fp_ftp }}"]

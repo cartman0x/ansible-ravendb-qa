@@ -1,0 +1,181 @@
+##################################################################################################
+# scenarios/centralized-backup/failover_responsible_node/failover_responsible_node.yml -- FAILOVER
+# WHEN THE RESPONSIBLE NODE GOES DOWN.  3 nodes.                                Qase: PW-32
+#
+# When the responsible node goes down, the task moves to another node after
+# Backup.MoveToNewResponsibleNodeGracePeriodInMin, and that node starts with a FULL backup about a
+# minute after taking over -- not at the next scheduled time.
+#
+# Pre-conditions: a 3-node cluster with a backup task on a database on every node;
+# Backup.MoveToNewResponsibleNodeGracePeriodInMin=fo_grace_min (set here on every node: settings.json +
+# restart; the hold is waited out; removed again at the end).
+# NOTE: restarts RavenDB on every node -- don't run other scenarios on the cluster at the same time.
+#
+# Steps:
+#   1. note the responsible node and stop it (systemctl stop ravendb);
+#   2. wait for the grace period -> the task moves to another node;
+#   3. on the new node -> its first backup starts within fo_first_backup_secs of the move, and it is a FULL;
+#   4. Local and Cluster status on the live nodes -> they agree on the last full backup.
+# The stopped node is started again at the end.
+#
+# RUN (lab already up; NODES=3 ../run.sh failover_responsible_node <build>)
+#   ansible-playbook scenarios/centralized-backup/failover_responsible_node/failover_responsible_node.yml
+##################################################################################################
+
+- name: Failover -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Failover
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_db: "{{ fo_db }}"
+    nodes: "{{ fo_tags | map('lower') | map('regex_replace', '^', fo_node[:-1]) | list }}"
+    down: "{{ fo_node[:-1] ~ fo_old | lower }}"
+    live: "{{ nodes | reject('equalto', down) | list }}"
+    task_id: "{{ cb_task_ids[fo_db ~ '/' ~ fo_task] }}"
+  tasks:
+    - name: Cluster nodes
+      ansible.builtin.uri:
+        url: "https://{{ fo_node }}.{{ ravendb_domain }}/cluster/topology"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: fo_topo
+
+    - name: Remember them -- needs at least 2
+      ansible.builtin.set_fact:
+        fo_tags: "{{ fo_topo.json.Topology.Members.keys() | list | sort }}"
+      failed_when: fo_topo.json.Topology.Members | length < 2
+
+    - name: Grace period {{ fo_grace_min }} min on every node; restart them
+      ansible.builtin.include_tasks: ../common/server_settings.yml
+      loop: "{{ nodes }}"
+      loop_control: { loop_var: cb_node }
+      vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: "{{ fo_grace_min | int }}" } }
+
+    - name: Run, always start the stopped node and restore the setting
+      block:
+        - name: Fresh database on {{ fo_tags | join(', ') }}
+          ansible.builtin.include_tasks: ../common/fresh_db.yml
+          vars: { cb_node: "{{ fo_node }}", cb_members: "{{ fo_tags }}", cb_seed_docs: 1000 }
+
+        - name: Create the task
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          vars:
+            cb_node: "{{ fo_node }}"
+            cb_task: "{{ fo_task }}"
+            cb_full_cron: "{{ fo_full_cron }}"
+            cb_incr_cron: "{{ fo_incr_cron }}"
+            cb_local_path: "/backups/failover-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+        - name: Wait out the startup hold
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_started_at }}", cb_offset_secs: "{{ fo_hold_secs }}" }
+
+        # --- step 1 ---
+        - name: Step 1 -- the responsible node
+          ansible.builtin.set_fact:
+            fo_old: "{{ task_info.ResponsibleNode.NodeTag }}"
+
+        - name: Step 1 -- stop RavenDB on {{ down }}
+          community.docker.docker_container_exec:
+            container: "{{ down }}"
+            command: systemctl stop ravendb
+
+        - name: Step 1 -- note the time
+          ansible.builtin.set_fact:
+            fo_stopped: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        # --- step 2 ---
+        - name: Step 2 -- wait until another node is responsible (up to {{ fo_grace_min }} min + 3)
+          ansible.builtin.uri:
+            url: "https://{{ live[0] }}.{{ ravendb_domain }}/databases/{{ fo_db | urlencode }}/tasks"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fo_tasks
+          vars:
+            resp: "{{ ((fo_tasks.json.OngoingTasks | selectattr('TaskId', 'equalto', task_id | int) | first).ResponsibleNode | default({}, true)).NodeTag | default('', true) }}"
+          until: resp not in ['', fo_old]
+          retries: "{{ (fo_grace_min | int + 3) * 6 }}"
+          delay: 10
+
+        - name: Step 2 -- the new node, and when it took over
+          ansible.builtin.set_fact:
+            fo_new: "{{ fo_node[:-1] ~ ((fo_tasks.json.OngoingTasks | selectattr('TaskId', 'equalto', task_id | int) | first).ResponsibleNode.NodeTag | lower) }}"
+            fo_moved: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+        # --- step 3 ---
+        - name: Step 3 -- wait for {{ fo_new }}'s first backup
+          ansible.builtin.include_tasks: ../common/wait_log.yml
+          vars:
+            cb_node: "{{ fo_new }}"
+            cb_log_args: [--db, "{{ fo_db }}", --task-id, "{{ task_id }}", --since, "{{ fo_stopped }}", --category, Completed]
+            cb_wait_secs: "{{ fo_first_backup_secs | int + 180 }}"
+
+        - name: Step 3 -- {{ fo_new }}'s decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars:
+            cb_node: "{{ fo_new }}"
+            cb_log_args: [--db, "{{ fo_db }}", --task-id, "{{ task_id }}", --since, "{{ fo_stopped }}"]
+
+        - name: Step 3 -- {{ fo_new }}'s local status
+          ansible.builtin.uri:
+            url: "https://{{ fo_new }}.{{ ravendb_domain }}/periodic-backup/status?name={{ fo_db | urlencode }}&taskId={{ task_id }}&type=Local"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: fo_local
+
+        - name: Step 3 -- the first backup started within {{ fo_first_backup_secs }} s of the move, and was a full
+          vars:
+            first: "{{ (cb_log.Entries | selectattr('Category', 'equalto', 'Started') | first).FirstTime[:19] }}"
+            delay: "{{ ((first | to_datetime('%Y-%m-%dT%H:%M:%S')) - (fo_moved | to_datetime('%Y-%m-%dT%H:%M:%S'))).total_seconds() }}"
+          ansible.builtin.assert:
+            that:
+              - delay | float <= fo_first_backup_secs | int
+              # the first backup after the move was a full: there is a full since the move
+              - (fo_local.json.Status.LastFullBackupInternal | default('', true))[:19] >= fo_moved[:19]
+            fail_msg: "moved {{ fo_moved }}; first Started {{ first }} ({{ delay }} s); local status LastFull {{ fo_local.json.Status.LastFullBackupInternal }}"
+            success_msg: "{{ fo_new }} took over at {{ fo_moved }} and ran a full {{ delay }} s later"
+
+        # --- step 4 ---
+        - name: Step 4 -- Local and Cluster status on the live nodes
+          ansible.builtin.uri:
+            url: "https://{{ item[0] }}.{{ ravendb_domain }}/periodic-backup/status?name={{ fo_db | urlencode }}&taskId={{ task_id }}&type={{ item[1] }}"
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          loop: "{{ live | product(['Cluster']) | list + [[fo_new, 'Local']] }}"
+          register: fo_statuses
+
+        - name: Step 4 -- they agree on the last full backup
+          vars:
+            fulls: "{{ fo_statuses.results | map(attribute='json.Status.LastFullBackupInternal') | list }}"
+          ansible.builtin.assert:
+            that: fulls | unique | length == 1
+            fail_msg: "LastFullBackup per (node, type): {{ fo_statuses.results | map(attribute='item') | zip(fulls) | list }}"
+            success_msg: "PASS -- the task moved from {{ fo_old }} to {{ fo_new }}, which started with a full; Local and Cluster status agree"
+      always:
+        - name: Start RavenDB on the stopped node again
+          when: fo_old is defined
+          community.docker.docker_container_exec:
+            container: "{{ down }}"
+            command: systemctl start ravendb
+
+        - name: Restore the default grace period; restart every node
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          loop: "{{ nodes }}"
+          loop_control: { loop_var: cb_node }
+          vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ fo_node }}"
+        cb_teardown_dbs: "{{ [fo_db] }}"

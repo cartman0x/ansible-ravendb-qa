@@ -1,0 +1,24 @@
+# scenarios/centralized-backup/backup_now_vs_scheduled/vars.yml -- inputs for backup_now_vs_scheduled.yml.
+# Every key can be overridden with -e on the command line.
+
+bn_node: "1a"
+bn_loaded_db: backup_now_loaded
+bn_idle_db: backup_now_idle
+bn_task: backup-now-vs-scheduled
+
+# A long backup: 20k x 2 KB random documents back up to ~26 MB; to a throttled FTP server (common/ftp_server.yml).
+# ~110 s at 236000 B/s.
+bn_seed_docs: 20000
+bn_ftp_rate: 236000
+
+# Step 3: Backup Now this many seconds before the scheduled slot.
+bn_now_before_slot_secs: 60
+
+# After the manual backup completes, the scheduled one must start within this (one runner tick + slack).
+bn_follow_secs: 90
+
+# Startup hold (Backup.ServerStartupGracePeriodInSec, default 300).
+bn_hold_secs: 300
+
+bn_idle_timeout_secs: 300
+bn_base_url: "https://{{ bn_node }}.{{ ravendb_domain }}"

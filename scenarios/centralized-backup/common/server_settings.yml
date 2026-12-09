@@ -1,0 +1,48 @@
+# scenarios/centralized-backup/common/server_settings.yml -- task file: set (or, with value null,
+# remove) settings.json keys on a docker node, restart RavenDB and wait for HTTPS.
+# Inputs: cb_node; cb_settings (dict, e.g. {"Backup.MaxNumberOfConcurrentBackups": 1});
+#         cb_skip_hold (default false): also wait out the startup hold
+#         (Backup.ServerStartupGracePeriodInSec, default 300 s) so the caller starts after it.
+# Sets cb_started_at: the server's StartUpTime (UTC) after the restart; cb_started_all: every one so far.
+
+- name: Set {{ cb_settings }} in {{ cb_node }}'s settings.json
+  community.docker.docker_container_exec:
+    container: "{{ cb_node }}"
+    argv:
+      - python3
+      - -c
+      - |
+        import json, sys
+        p = "/etc/ravendb/settings.json"
+        s = json.load(open(p))
+        for k, v in json.loads(sys.argv[1]).items():
+            if v is None:
+                s.pop(k, None)
+            else:
+                s[k] = v
+        json.dump(s, open(p, "w"), indent=2)
+      - "{{ cb_settings | to_json }}"
+
+- name: Restart RavenDB on {{ cb_node }}
+  community.docker.docker_container_exec:
+    container: "{{ cb_node }}"
+    command: systemctl restart ravendb
+
+- name: Wait for {{ cb_node }} to answer
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/admin/stats"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_stats
+  until: cb_stats.status == 200
+  retries: 60
+  delay: 2
+
+- name: Remember when it started
+  ansible.builtin.set_fact:
+    cb_started_at: "{{ cb_stats.json.StartUpTime[:19] }}"
+    cb_started_all: "{{ cb_started_all | default([]) + [cb_stats.json.StartUpTime[:19]] }}"
+
+- name: Wait out the startup hold
+  when: cb_skip_hold | default(false) | bool
+  ansible.builtin.include_tasks: wait_hold.yml

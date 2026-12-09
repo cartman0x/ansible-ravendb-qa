@@ -1,0 +1,27 @@
+# scenarios/centralized-backup/queue_freed_slot/vars.yml -- inputs for queue_freed_slot.yml.
+# Every key can be overridden with -e on the command line.
+
+qf_node: "1a"
+qf_big_db: queue_freed_slot_big
+qf_small_db: queue_freed_slot_small
+qf_task: queue-freed-slot
+
+# Backup.MaxNumberOfConcurrentBackups for the test (restored to the default at the end).
+qf_limit: 1
+
+# A long backup: 20k x 2 KB random documents back up to ~26 MB; to a throttled FTP server (common/ftp_server.yml).
+# ~200 s at 130000 B/s: longer than every lead in qf_rounds, so A still runs at B's slot.
+qf_seed_docs: 20000
+qf_ftp_rate: 130000
+
+# Per round: Backup Now on the big database this many seconds before the small one's slot.  Two
+# rounds with different leads, so the big backup ends at a different point of the runner's pass.
+qf_rounds: [120, 95]
+
+# B must start within qf_ok_secs of A completing.  Reported bands: <= 5 s fine; ~30 s the wake-up on a
+# freed place didn't work (the ConcurrentBackupsDelayInSec recheck); ~60 s it waited for a regular pass.
+qf_ok_secs: 5
+
+# The startup hold set with the limit (Backup.ServerStartupGracePeriodInSec; default 300): shorter, as
+# this scenario only waits it out.  The restore removes it again.
+qf_hold_secs: 60

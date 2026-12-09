@@ -1,0 +1,33 @@
+# scenarios/centralized-backup/common/ftp_server.yml -- task file: (re)create an FTP server container
+# (vsftpd) on the lab network.  RavenDB reaches it as ftp://<cb_ftp_name>:21/, user and password
+# cb_ftp_user (default ravenqa/ravenqa); files land in /ftp/<user> inside the container.
+# Inputs: cb_ftp_name (default ftp), cb_ftp_user (default ravenqa),
+#         cb_ftp_rate (bytes/s per upload, vsftpd local_max_rate; default 0 = no limit).
+# A slow FTP server is how these scenarios get a "long backup" without sudo (a disk cap needs root):
+# a backup is not done until its upload is.  The upload must be much bigger than the kernel's socket
+# buffers (a few MB), or they absorb it and RavenDB reports it done at once: seed with incompressible
+# data (fresh_db.yml cb_seed_random).  20k x 2 KB random documents back up to ~26 MB: ~130 s at 200 KB/s.
+
+- name: Start the FTP server '{{ cb_ftp_name | default('ftp') }}' on {{ docker_network_name }} (rate {{ cb_ftp_rate | default(0) }} B/s)
+  community.docker.docker_container:
+    name: "{{ cb_ftp_name | default('ftp') }}"
+    image: delfer/alpine-ftp-server:latest
+    state: started
+    recreate: true
+    networks: [{ name: "{{ docker_network_name }}" }]
+    env:
+      USERS: "{{ cb_ftp_user | default('ravenqa') }}|{{ cb_ftp_user | default('ravenqa') }}"
+      ADDRESS: "{{ cb_ftp_name | default('ftp') }}"
+      CONF_pasv_addr_resolve: "YES"
+      CONF_chroot_local_user: "YES"
+      CONF_allow_writeable_chroot: "YES"
+      CONF_local_max_rate: "{{ cb_ftp_rate | default(0) | string }}"
+
+- name: Wait for the FTP port
+  community.docker.docker_container_exec:
+    container: "{{ cb_ftp_name | default('ftp') }}"
+    argv: [sh, -c, "nc -z 127.0.0.1 21"]
+  register: cb_ftp_up
+  until: cb_ftp_up.rc == 0
+  retries: 15
+  delay: 2

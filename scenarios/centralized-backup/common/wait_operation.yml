@@ -1,0 +1,17 @@
+# scenarios/centralized-backup/common/wait_operation.yml -- task file: wait until a database operation
+# leaves InProgress.  Inputs: cb_node, cb_db, cb_op_id; cb_op_timeout_secs (default 600).
+# Sets: cb_op = the final operation state.
+
+- name: Wait for operation {{ cb_op_id }} on {{ cb_db }}
+  ansible.builtin.uri:
+    url: "https://{{ cb_node }}.{{ ravendb_domain }}/databases/{{ cb_db | urlencode }}/operations/state?id={{ cb_op_id }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: cb_op_state
+  until: cb_op_state.json.Status != 'InProgress'
+  retries: "{{ cb_op_timeout_secs | default(600) | int // 3 }}"
+  delay: 3
+
+- name: Remember it
+  ansible.builtin.set_fact:
+    cb_op: "{{ cb_op_state.json }}"

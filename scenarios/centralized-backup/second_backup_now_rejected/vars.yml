@@ -1,0 +1,17 @@
+# scenarios/centralized-backup/second_backup_now_rejected/vars.yml -- inputs for second_backup_now_rejected.yml.
+# Every key can be overridden with -e on the command line.
+
+sn_node: "1a"
+sn_db: second_backup_now_rejected
+sn_task: second-backup-now
+
+# The backup must still be running when the second call comes.  A local backup of a small seed takes
+# well under a second, so the task backs up to a throttled FTP server (common/ftp_server.yml):
+# 5k x 2 KB random documents, ~6.5 MB, ~15 s at 500 KB/s.
+sn_seed_docs: 5000
+sn_ftp_rate: 500000
+
+# Delay between the two Backup Now calls.
+sn_gap_ms: 100
+
+sn_base_url: "https://{{ sn_node }}.{{ ravendb_domain }}"

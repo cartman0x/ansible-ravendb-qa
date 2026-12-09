@@ -1,0 +1,21 @@
+# scenarios/centralized-backup/disable_delete_running_task/vars.yml -- inputs for disable_delete_running_task.yml.
+# Every key can be overridden with -e on the command line.
+
+dd_node: "1a"
+dd_db: disable_delete_running_task
+dd_task_disable: dd-disabled-while-running
+dd_task_delete: dd-deleted-while-running
+
+# A long backup: 20k x 2 KB random documents back up to ~26 MB; to a throttled FTP server (common/ftp_server.yml).
+# ~160 s at 162000 B/s.
+dd_seed_docs: 20000
+dd_ftp_rate: 162000
+
+# Both tasks' schedule; the test waits one period (+ dd_past_slot_secs) after each cancel.
+dd_every_min: 3
+dd_past_slot_secs: 90
+
+# Let the backup run this long before disabling / deleting it.
+dd_run_secs: 15
+
+dd_base_url: "https://{{ dd_node }}.{{ ravendb_domain }}"

@@ -1,0 +1,89 @@
+# scenarios/centralized-backup/server_wide_excluded_databases/phase.yml -- one phase: the task covers
+# ex_phase.inc only (ex_phase.exc is excluded); at the slot only ex_phase.inc is backed up.
+# Input: ex_phase {step, inc, exc, want_exc: backup files exc should have after the slot (inc: 1)}.
+
+- name: Step {{ ex_phase.step }} -- the slot
+  ansible.builtin.include_tasks: ../common/next_slot.yml
+  vars: { cb_every_min: 1, cb_min_lead_secs: "{{ ex_lead_secs }}" }
+
+- name: Step {{ ex_phase.step }} -- the task covers {{ ex_phase.inc }}, excludes {{ ex_phase.exc }} (full at {{ cb_slot }} UTC)
+  ansible.builtin.include_tasks: ../common/server_wide_task.yml
+  vars:
+    cb_sw_dbs: ["{{ ex_phase.inc }}"]
+    cb_full_cron: "{{ cb_slot_cron }}"
+    cb_local_path: "{{ ex_path }}"
+
+- name: Step {{ ex_phase.step }} -- the task as stored
+  ansible.builtin.uri:
+    url: "{{ ex_base_url }}/admin/configuration/server-wide/tasks?type=Backup&name={{ ex_task | urlencode }}"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: ex_sw
+
+- name: Step {{ ex_phase.step }} -- ongoing tasks of {{ ex_phase.inc }}, {{ ex_phase.exc }}
+  ansible.builtin.uri:
+    url: "{{ ex_base_url }}/databases/{{ item | urlencode }}/tasks"
+    client_cert: "{{ cert_dir }}/client.pem"
+    ca_path: "{{ cert_ca_crt }}"
+  register: ex_tasks
+  loop: ["{{ ex_phase.inc }}", "{{ ex_phase.exc }}"]
+  # the change reaches the databases' records shortly after the PUT
+  until: (item == ex_phase.inc) == (sw_name in (ex_tasks.json.OngoingTasks | default([]) | map(attribute='TaskName') | list))
+  retries: 10
+  delay: 2
+  failed_when: false
+
+- name: Step {{ ex_phase.step }} -- {{ ex_phase.exc }} is excluded and has no task; {{ ex_phase.inc }} has it
+  vars:
+    excluded: "{{ (ex_sw.json.Results | selectattr('Name', 'equalto', ex_task) | first).ExcludedDatabases }}"
+  ansible.builtin.assert:
+    that:
+      - ex_phase.exc in excluded
+      - ex_phase.inc not in excluded
+      - has_task == [1, 0]
+    fail_msg: "excluded {{ excluded }}; has the task [in, out]: {{ has_task }}"
+
+- name: Step {{ ex_phase.step }} -- note the time (later log entries count)
+  ansible.builtin.set_fact:
+    ex_since: "{{ lookup('pipe', 'date -u +%FT%T') }}"
+
+- name: Step {{ ex_phase.step + 1 }} -- wait for {{ ex_phase.inc }}'s backup (slot {{ cb_slot }} UTC)
+  ansible.builtin.include_tasks: ../common/sleep_until.yml
+  vars: { cb_until: "{{ cb_slot }}" }
+
+- name: Step {{ ex_phase.step + 1 }} -- backup files in {{ ex_path }}
+  ansible.builtin.shell: >-
+    docker exec {{ ex_node }} find {{ ex_path }} -type f -name '*.ravendb-full-backup' -printf '%P\n' 2>/dev/null
+  register: ex_files
+  until: files_of | select('equalto', ex_phase.inc) | list | length >= 1
+  retries: "{{ ex_slot_timeout_secs | int // 5 + 1 }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Step {{ ex_phase.step + 1 }} -- two runner passes past the slot, in case the excluded one runs late
+  ansible.builtin.include_tasks: ../common/sleep_until.yml
+  vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: 125 }
+
+- name: Step {{ ex_phase.step + 1 }} -- backup files again
+  ansible.builtin.shell: >-
+    docker exec {{ ex_node }} find {{ ex_path }} -type f -name '*.ravendb-full-backup' -printf '%P\n' 2>/dev/null
+  register: ex_files
+  changed_when: false
+
+- name: Step {{ ex_phase.step + 1 }} -- decision log for the task since the change
+  ansible.builtin.include_tasks: ../common/read_log.yml
+  vars: { cb_log_args: [--task, "{{ sw_name }}", --since, "{{ ex_since }}"] }
+
+- name: Step {{ ex_phase.step + 1 }} -- only {{ ex_phase.inc }} was backed up
+  vars:
+    entries_out: "{{ cb_log.Entries | selectattr('Database', 'equalto', ex_phase.exc) | list }}"
+    started_in: "{{ cb_log.Entries | selectattr('Database', 'equalto', ex_phase.inc) | selectattr('Category', 'equalto', 'Started') | list }}"
+  ansible.builtin.assert:
+    that:
+      - files_of | select('equalto', ex_phase.inc) | list | length == 1
+      - files_of | select('equalto', ex_phase.exc) | list | length == ex_phase.want_exc
+      - started_in | length == 1
+      - entries_out | length == 0
+    fail_msg: "files {{ ex_files.stdout_lines }}; {{ ex_phase.inc }} Started {{ started_in | length }}; {{ ex_phase.exc }} log entries {{ entries_out | map(attribute='Reason') | list }} (log above)"
+    success_msg: "{{ ex_phase.inc }} backed up at {{ cb_slot }}; {{ ex_phase.exc }} untouched"

@@ -1,0 +1,20 @@
+# scenarios/centralized-backup/failover_responsible_node/vars.yml -- inputs for failover_responsible_node.yml.
+# Every key can be overridden with -e on the command line.
+
+# Any node of a 3-node cluster (NODES=3 ../run.sh ...); the database is placed on every node.
+fo_node: "1a"
+fo_db: failover_responsible_node
+fo_task: failover-backup
+
+# Backup.MoveToNewResponsibleNodeGracePeriodInMin during the test (default 30; set on every node here,
+# removed again at the end).
+fo_grace_min: 5
+
+fo_full_cron: "*/10 * * * *"
+fo_incr_cron: "*/2 * * * *"
+
+# The new node's first backup must start within this many seconds after it takes over ("about 1 minute").
+fo_first_backup_secs: 120
+
+# The startup hold after the settings restart (Backup.ServerStartupGracePeriodInSec, default 300).
+fo_hold_secs: 300

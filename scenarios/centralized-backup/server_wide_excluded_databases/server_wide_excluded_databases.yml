@@ -1,0 +1,80 @@
+##################################################################################################
+# scenarios/centralized-backup/server_wide_excluded_databases/server_wide_excluded_databases.yml --
+# A SERVER-WIDE BACKUP SKIPS ITS EXCLUDED DATABASES; MOVING THE EXCLUSION MOVES THE BACKUP.
+# ONE node.                                                                   Qase: none yet
+#
+# Pre-conditions: none.  The server-wide task covers only the database under test (every other
+# database on the node is excluded -- Studio's "Exclude databases" toggle) and is deleted at the end.
+#
+# Steps:
+#   1. databases A and B; a server-wide task with B excluded, full at slot 1
+#      -> A has the task, B doesn't;
+#   2. slot 1 -> A is backed up; B has no backup and no decision-log entry for the task;
+#   3. exclude A instead of B, full at slot 2 -> B has the task, A doesn't;
+#   4. slot 2 -> B is backed up; A has no new backup and no decision-log entry after the change.
+#
+# RUN (lab already up; ../run.sh server_wide_excluded_databases <build>)
+#   ansible-playbook scenarios/centralized-backup/server_wide_excluded_databases/server_wide_excluded_databases.yml
+##################################################################################################
+
+- name: Server-wide excluded databases -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Server-wide excluded databases
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ ex_node }}"
+    cb_sw_task: "{{ ex_task }}"
+    sw_name: "Server Wide Backup, {{ ex_task }}"
+    # backup files under the task's folder: <db>/<backup folder>/<file>
+    files_of: "{{ ex_files.stdout_lines | map('regex_search', '^[^/]+') | list }}"
+    has_task: "{{ ex_tasks.results | map(attribute='json.OngoingTasks', default=[]) | map('map', attribute='TaskName') | map('list') | map('intersect', [sw_name]) | map('length') | list }}"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+
+    - name: Pick a fresh backup folder
+      ansible.builtin.set_fact:
+        ex_path: "/backups/server-wide-excluded-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+
+    - name: Fresh databases A and B
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      loop: ["{{ ex_db_a }}", "{{ ex_db_b }}"]
+      loop_control: { loop_var: cb_db }
+      vars: { cb_seed_docs: 1000 }
+
+    - name: Remove the server-wide task left from an earlier run
+      ansible.builtin.include_tasks: ../common/server_wide_task.yml
+      vars: { cb_sw_state: absent }
+
+    - name: Run, always delete the server-wide task
+      block:
+        - name: Two phases (the exclusion moves from B to A)
+          ansible.builtin.include_tasks: phase.yml
+          loop:
+            - { step: 1, inc: "{{ ex_db_a }}", exc: "{{ ex_db_b }}", want_exc: 0 }
+            - { step: 3, inc: "{{ ex_db_b }}", exc: "{{ ex_db_a }}", want_exc: 1 }
+          loop_control: { loop_var: ex_phase }
+
+        - name: Verdict
+          ansible.builtin.debug:
+            msg: "PASS -- the excluded database got no task and no backup; moving the exclusion moved the backup"
+      always:
+        - name: Delete the server-wide task
+          ansible.builtin.include_tasks: ../common/server_wide_task.yml
+          vars: { cb_sw_state: absent }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ ex_node }}"
+        cb_teardown_dbs: "{{ [ex_db_a, ex_db_b] }}"

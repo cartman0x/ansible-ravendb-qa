@@ -1,0 +1,23 @@
+# scenarios/centralized-backup/disabled_database_no_backup/vars.yml -- inputs for disabled_database_no_backup.yml.
+# Every key can be overridden with -e on the command line.
+
+dx_node: "1a"
+dx_db: disabled_database_no_backup
+dx_task: disabled-database
+
+# Step 2: a short cron; watch dx_slots slots.
+dx_cron: "* * * * *"
+dx_slots: 3
+
+# Step 3: a fixed slot this far away, so the database can go idle first
+# (Backup.KeepIdleDatabaseLoadedBeforeBackupInMin, default 5).
+dx_lead_secs: 480
+
+# Watch this long past a slot (runner tick 60 s + slack).
+dx_past_slot_secs: 90
+
+# Step 4: the startup hold (Backup.ServerStartupGracePeriodInSec, default 300).
+dx_hold_secs: 300
+
+dx_idle_timeout_secs: 300
+dx_base_url: "https://{{ dx_node }}.{{ ravendb_domain }}"

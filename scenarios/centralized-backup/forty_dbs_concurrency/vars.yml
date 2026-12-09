@@ -1,0 +1,31 @@
+# scenarios/centralized-backup/forty_dbs_concurrency/vars.yml -- inputs for forty_dbs_concurrency.yml.
+# Every key can be overridden with -e on the command line.
+
+fd_node: "1a"
+fd_db_prefix: forty_dbs_
+fd_count: 40
+fd_task: forty-dbs
+
+# Backup.MaxNumberOfConcurrentBackups for the test (restored to the default at the end).
+fd_limit: 3
+
+# Each backup should take ~10-20 s: to a throttled FTP server (vsftpd limits each upload on its own).
+# 8k x 2 KB random documents back up to ~10 MB: ~15 s at 700 KB/s.
+fd_seed_docs: 8000
+fd_seed_pad_bytes: 2000
+fd_ftp_rate: 700000
+
+# The task on every database: full */10 (the test runs one slot, at least fd_lead_secs after the tasks exist).
+fd_every_min: 10
+fd_lead_secs: 90
+
+# How long all backups may take after the slot.
+fd_run_timeout_secs: 1200
+
+# "Each time a backup completes, the next one starts within seconds."
+fd_follow_secs: 10
+
+# The startup hold set with the limit (Backup.ServerStartupGracePeriodInSec; default 300): shorter, as
+# this scenario only waits it out.  The restore removes it again.
+fd_hold_secs: 60
+fd_base_url: "https://{{ fd_node }}.{{ ravendb_domain }}"

@@ -367,3 +367,9 @@
           - hb_results.unloaded | default(false)
         fail_msg: "FAIL -- round results: {{ hb_results | default({}) }} (reports above)"
         success_msg: "PASS -- the backup was held back after both restarts and ran as soon as the hold ended"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ hb_node }}"
+        cb_teardown_dbs: "{{ [hb_db] }}"

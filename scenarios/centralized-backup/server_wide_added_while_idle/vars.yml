@@ -1,0 +1,15 @@
+# scenarios/centralized-backup/server_wide_added_while_idle/vars.yml -- inputs for server_wide_added_while_idle.yml.
+# Every key can be overridden with -e on the command line.
+
+sa_node: "1a"
+sa_db: server_wide_added_while_idle
+sa_task: server-wide-added-while-idle
+
+# The server-wide task's full backup is due at a fixed time this far after it is created ("within 5 min").
+sa_lead_secs: 240
+
+# How long after the slot the backup may take to complete (runner tick 60 s + load + backup).
+sa_slot_timeout_secs: 180
+
+sa_idle_timeout_secs: 300
+sa_base_url: "https://{{ sa_node }}.{{ ravendb_domain }}"

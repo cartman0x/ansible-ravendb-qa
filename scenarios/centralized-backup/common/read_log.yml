@@ -1,0 +1,24 @@
+# scenarios/centralized-backup/common/read_log.yml -- task file: read a node's backup decision log
+# (common/decision_log.py), print it, and set cb_log = {"Summary": ..., "Entries": [...]}.
+# Inputs: cb_node; cb_log_args (list, e.g. ['--db', 'x', '--since', '2026-12-06T10:00:00']);
+#         cb_log_file (default /tmp/<cb_node>-decision-log.json; kept for the report).
+
+- name: Read {{ cb_node }}'s decision log
+  ansible.builtin.command:
+    argv: >-
+      {{ [lookup('env', 'HOME') ~ '/.ravendb_ansible/bin/python',
+          playbook_dir ~ '/../common/decision_log.py',
+          '--node-url', 'https://' ~ cb_node ~ '.' ~ ravendb_domain,
+          '--cert', cert_dir ~ '/client.pem', '--ca', cert_ca_crt,
+          '--out', cb_log_file | default('/tmp/' ~ cb_node ~ '-decision-log.json')]
+         + (cb_log_args | default([])) }}
+  register: cb_log_run
+  changed_when: false
+
+- name: Load it
+  ansible.builtin.set_fact:
+    cb_log: "{{ lookup('file', cb_log_file | default('/tmp/' ~ cb_node ~ '-decision-log.json')) | from_json }}"
+
+- name: Decision log
+  ansible.builtin.debug:
+    msg: "{{ cb_log_run.stdout_lines }}"

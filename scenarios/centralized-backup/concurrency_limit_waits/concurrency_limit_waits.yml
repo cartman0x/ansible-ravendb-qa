@@ -1,0 +1,189 @@
+##################################################################################################
+# scenarios/centralized-backup/concurrency_limit_waits/concurrency_limit_waits.yml -- THE CONCURRENCY
+# LIMIT HOLDS SCHEDULED BACKUPS UNTIL A PLACE FREES.  ONE node.                 Qase: PW-29
+#
+# Design section 5: the ConcurrentBackup policy is re-checked every tick (Backup.ConcurrentBackupsDelayInSec,
+# 30 s, while full), no fixed retry delays; a freed place wakes the runner at once.
+#
+# Pre-conditions: Backup.MaxNumberOfConcurrentBackups=cl_limit (set here: settings.json + restart, then
+# the startup hold is waited out; the setting is removed again at the end).  Databases A and B with long
+# backups (a throttled FTP destination) due at the same minute.
+# NOTE: restarts RavenDB twice -- don't run other scenarios on the node at the same time.
+#
+# Steps:
+#   1. wait for the slot -> one database starts backing up;
+#   2. while it runs: the other has ONE Waiting row, detail ConcurrentBackup, "The maximum number of
+#      concurrent backups (1) is reached.", whose count grows; the cards show Running 1/1, 1 waiting;
+#   3. the first finishes -> the second starts within cl_follow_secs;
+#   4. (API side of Studio's "are you sure" dialog) while one Backup Now runs, a Backup Now of the other
+#      fails with ConcurrentBackupsLimitReachedException; with ignoreConcurrencyLimit=true it runs: 2 at once.
+#
+# RUN (lab already up; ../run.sh concurrency_limit_waits <build>)
+#   ansible-playbook scenarios/centralized-backup/concurrency_limit_waits/concurrency_limit_waits.yml
+##################################################################################################
+
+- name: Concurrency limit -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Concurrency limit
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ cl_node }}"
+  tasks:
+    - name: Throttled FTP server
+      ansible.builtin.include_tasks: ../common/ftp_server.yml
+      vars: { cb_ftp_name: ftp-concurrency, cb_ftp_rate: "{{ cl_ftp_rate }}" }
+
+    - name: Fresh databases
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      loop: "{{ cl_dbs }}"
+      loop_control: { loop_var: cb_db }
+      vars: { cb_seed_docs: "{{ cl_seed_docs }}", cb_seed_pad_bytes: 2000, cb_seed_random: true }
+
+    - name: Tasks (never due until the slot is set)
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      loop: "{{ cl_dbs }}"
+      loop_control: { loop_var: cb_db }
+      vars: { cb_task: "{{ cl_task }}", cb_full_cron: "0 0 1 1 *", cb_ftp_url: "ftp://ftp-concurrency:21/{{ cb_db }}" }
+
+    - name: Run, always restore the limit
+      block:
+        - name: Set the limit to {{ cl_limit }}; restart; wait out the hold
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars:
+            cb_settings: { Backup.MaxNumberOfConcurrentBackups: "{{ cl_limit | int }}", Backup.ServerStartupGracePeriodInSec: "{{ cl_hold_secs | int }}" }
+            cb_skip_hold: true
+            cb_hold_secs: "{{ cl_hold_secs }}"
+
+        # --- step 1 ---
+        - name: Step 1 -- the slot
+          ansible.builtin.include_tasks: ../common/next_slot.yml
+          vars: { cb_every_min: 1, cb_min_lead_secs: "{{ cl_lead_secs }}" }
+
+        - name: Step 1 -- both tasks at {{ cb_slot }} UTC
+          ansible.builtin.include_tasks: ../common/backup_task.yml
+          loop: "{{ cl_dbs }}"
+          loop_control: { loop_var: cb_db }
+          vars:
+            cb_task: "{{ cl_task }}"
+            cb_full_cron: "{{ cb_slot_cron }}"
+            cb_ftp_url: "ftp://ftp-concurrency:21/{{ cb_db }}"
+
+        # --- step 2 ---
+        - name: Step 2 -- wait until {{ cl_summary_after_secs }} s after the slot
+          ansible.builtin.include_tasks: ../common/sleep_until.yml
+          vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: "{{ cl_summary_after_secs }}" }
+
+        - name: Step 2 -- status cards
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ cl_dbs[0] }}", --db, "{{ cl_dbs[1] }}", --since, "{{ cb_slot }}"] }
+
+        - name: Step 2 -- remember them
+          ansible.builtin.set_fact:
+            cl_summary: "{{ cb_log.Summary }}"
+
+        # --- step 3 ---
+        - name: Step 3 -- wait until both completed
+          ansible.builtin.include_tasks: ../common/wait_log.yml
+          vars:
+            cb_log_args: [--db, "{{ cl_dbs[0] }}", --db, "{{ cl_dbs[1] }}", --since, "{{ cb_slot }}", --category, Completed]
+            cb_min: 2
+            cb_wait_secs: 600
+
+        - name: Steps 1-3 -- decision log
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ cl_dbs[0] }}", --db, "{{ cl_dbs[1] }}", --since, "{{ cb_slot }}"] }
+
+        - name: Steps 1-3 -- check
+          vars:
+            started: "{{ cb_log.Entries | selectattr('Category', 'equalto', 'Started') | list }}"
+            completed: "{{ cb_log.Entries | selectattr('Category', 'equalto', 'Completed') | list }}"
+            first: "{{ started[0].Database }}"
+            second: "{{ started[1].Database }}"
+            waits: "{{ cb_log.Entries | selectattr('Database', 'equalto', second) | selectattr('Detail', 'equalto', 'ConcurrentBackup') | list }}"
+            first_done: "{{ completed | selectattr('Database', 'equalto', first) | map(attribute='FirstTime') | first }}"
+            gap: "{{ ((started[1].FirstTime[:19] | to_datetime('%Y-%m-%dT%H:%M:%S')) - (first_done[:19] | to_datetime('%Y-%m-%dT%H:%M:%S'))).total_seconds() }}"
+          ansible.builtin.assert:
+            that:
+              - started | length == 2
+              - started[0].FirstTime[:19] < cb_slot[:16] ~ ':59'
+              - waits | length == 1
+              - waits[0].Reason == 'The maximum number of concurrent backups (' ~ cl_limit ~ ') is reached.'
+              - waits[0].Count > 1
+              - cl_summary.Running.DatabasesBackingUp == 1
+              - cl_summary.Running.Max == cl_limit | int
+              - cl_summary.Running.WaitingForSlot == 1
+              - gap | float >= 0
+              - gap | float <= cl_follow_secs | int
+            fail_msg: >-
+              Started {{ started | map(attribute='Database') | list }} at {{ started | map(attribute='FirstTime') | list }};
+              ConcurrentBackup rows for {{ second }}: {{ waits | map(attribute='Count') | list }} {{ waits | map(attribute='Reason') | list }};
+              cards at slot+{{ cl_summary_after_secs }}s {{ cl_summary.Running }}; {{ second }} started {{ gap }} s after {{ first }} completed
+            success_msg: "{{ first }} ran, {{ second }} waited ({{ waits[0].Count }} checks, one row) and started {{ gap }} s after {{ first }} completed"
+
+        # --- step 4 ---
+        - name: Step 4 -- Backup Now on A
+          ansible.builtin.include_tasks: ../common/backup_now.yml
+          vars: { cb_db: "{{ cl_dbs[0] }}", cb_task_id: "{{ cb_task_ids[cl_dbs[0] ~ '/' ~ cl_task] }}" }
+
+        - name: Step 4 -- remember A's operation
+          ansible.builtin.set_fact:
+            cl_op_a: "{{ cb_now.OperationId }}"
+
+        - name: Step 4 -- Backup Now on B -- refused
+          ansible.builtin.uri:
+            url: "{{ cl_base_url }}/databases/{{ cl_dbs[1] | urlencode }}/admin/backup/database?taskId={{ cb_task_ids[cl_dbs[1] ~ '/' ~ cl_task] }}"
+            method: POST
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+            status_code: [-1, 200, 400, 409, 500, 503]
+            return_content: true
+          register: cl_refused
+
+        - name: Step 4 -- Backup Now on B with ignoreConcurrencyLimit=true
+          ansible.builtin.uri:
+            url: "{{ cl_base_url }}/databases/{{ cl_dbs[1] | urlencode }}/admin/backup/database?taskId={{ cb_task_ids[cl_dbs[1] ~ '/' ~ cl_task] }}&ignoreConcurrencyLimit=true"
+            method: POST
+            client_cert: "{{ cert_dir }}/client.pem"
+            ca_path: "{{ cert_ca_crt }}"
+          register: cl_forced
+
+        - name: Step 4 -- status cards
+          ansible.builtin.include_tasks: ../common/read_log.yml
+          vars: { cb_log_args: [--db, "{{ cl_dbs[1] }}", --category, Waiting] }
+
+        - name: Step 4 -- check
+          ansible.builtin.assert:
+            that:
+              - cl_refused.status != 200
+              - cl_refused.content is search('ConcurrentBackupsLimitReached|maximum number of concurrent backup')
+              - cb_log.Summary.Running.DatabasesBackingUp == 2
+            fail_msg: "refused: HTTP {{ cl_refused.status }} {{ cl_refused.content | default('') | truncate(300) }}; forced: HTTP {{ cl_forced.status }}; running now {{ cb_log.Summary.Running }}"
+            success_msg: "PASS -- the limit held the scheduled backup; Backup Now was refused at the limit and ran past it with ignoreConcurrencyLimit"
+
+        - name: Step 4 -- let both finish
+          ansible.builtin.include_tasks: ../common/wait_operation.yml
+          vars: { cb_db: "{{ item.db }}", cb_op_id: "{{ item.op }}" }
+          loop:
+            - { db: "{{ cl_dbs[0] }}", op: "{{ cl_op_a }}" }
+            - { db: "{{ cl_dbs[1] }}", op: "{{ cl_forced.json.OperationId }}" }
+      always:
+        - name: Restore the default limit; restart
+          ansible.builtin.include_tasks: ../common/server_settings.yml
+          vars: { cb_settings: { Backup.MaxNumberOfConcurrentBackups: null, Backup.ServerStartupGracePeriodInSec: null } }
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ cl_node }}"
+        cb_teardown_dbs: "{{ cl_dbs }}"
+        cb_teardown_ftp: [ftp-concurrency]

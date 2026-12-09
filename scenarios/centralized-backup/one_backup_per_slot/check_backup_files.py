@@ -9,7 +9,8 @@ Server time must be UTC: RavenDB names the files and folders by the server's loc
 Rules, for slots first_slot + k*incr_every (k = 0 .. slots-1):
   * every slot has exactly one backup file stamped in [slot, slot + tolerance);
   * it is a FULL file when the slot is on the full schedule (minute % full_every == 0) or when it is
-    the first slot (a task's first backup is always full); otherwise an INCREMENTAL file;
+    the first slot (a task's first backup is always full); otherwise an INCREMENTAL file
+    (--full-every 0: no full schedule, only the first backup is a full);
   * an incremental sits in the same folder as the full before it (a full starts a new folder);
   * an incremental is smaller than max_incr_ratio x the full before it -- one as big as a full
     backed up the whole database again, though its name says incremental;
@@ -38,7 +39,7 @@ def main():
     ap.add_argument("--first-slot", required=True, help="UTC, e.g. 2026-12-02T08:05:00")
     ap.add_argument("--slots", type=int, required=True)
     ap.add_argument("--incr-every", type=int, required=True, help="minutes")
-    ap.add_argument("--full-every", type=int, required=True, help="minutes")
+    ap.add_argument("--full-every", type=int, required=True, help="minutes; 0 = no full schedule")
     ap.add_argument("--tolerance-sec", type=int, default=240)
     ap.add_argument("--max-incr-ratio", type=float, default=0.1, help="incremental size / size of the full before it")
     a = ap.parse_args()
@@ -66,7 +67,7 @@ def main():
     errors, rows, used = [], [], set()
     last_full_folder, last_full_size = None, None
     for i, s in enumerate(slots):
-        want = "full" if i == 0 or s.minute % a.full_every == 0 else "incremental"
+        want = "full" if i == 0 or (a.full_every and s.minute % a.full_every == 0) else "incremental"
         hits = [f for f in files if s <= f["ts"] < s + tol]
         used.update(id(f) for f in hits)
         if not hits:

@@ -1,0 +1,228 @@
+##################################################################################################
+# scenarios/centralized-backup/idle_db_loaded_when_due/idle_db_loaded_when_due.yml -- AN IDLE
+# DATABASE IS LOADED AND BACKED UP WHEN ITS BACKUP IS DUE.  ONE node.          Qase: PW-22
+#
+# The runner loads an unloaded database when one of its tasks is due (7.2 had wake-up timers; the
+# runner has none).  An incremental with nothing to back up must not load it.
+#
+# Pre-conditions:
+#   - the lab installed with short idle settings, or the idle waits time out:
+#       -e '{"ravendb_settings": {"Databases.MaxIdleTimeInSec": 60, "Databases.FrequencyToCheckForIdleInSec": 10}}'
+#   - Backup.BackupRunnerFrequencyInSec and Backup.DatabaseLoadedGracePeriodInSec at defaults (60);
+#   - no Studio tab open on the database (it keeps it loaded).
+#
+# Steps:
+#   1. create the task (a full at a fixed slot il_lead_secs away); wait until the database is idle;
+#   2. write nothing, wait for the slot      -> it loads; Started then Completed; the status is updated;
+#   3. wait for the idle check               -> it unloads again;
+#   4. edit the task: full il_edit_cron, a NEW folder -> the next backup lands in the new folder at the
+#      new time, and nothing more in the old one;
+#   5. add an incremental (every 10 min), change nothing, let it go idle -> it stays unloaded through
+#      the second slot (the first may back up the task edit itself); the log shows NoChanges.
+#
+# RUN (lab already up; ../run.sh idle_db_loaded_when_due <build> -e '{"ravendb_settings": ...}')
+#   ansible-playbook scenarios/centralized-backup/idle_db_loaded_when_due/idle_db_loaded_when_due.yml
+##################################################################################################
+
+- name: Idle database loaded when due -- client venv (decision log reader)
+  ansible.builtin.import_playbook: ../../../toolbox/_internal/ensure_ravendb_venv.yml
+
+
+- name: Idle database loaded when due
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [vars.yml]
+  force_handlers: true   # so disable_on_failure.yml runs after a failure too
+  handlers:
+    - name: disable backups on failure
+      ansible.builtin.include_tasks: ../common/disable_on_failure.yml
+  vars:
+    cb_disable_on_failure: true   # backup_task.yml / server_wide_task.yml notify the handler above
+    cb_node: "{{ il_node }}"
+    cb_db: "{{ il_db }}"
+    cb_dbs: ["{{ il_db }}"]
+    cb_idle_timeout_secs: "{{ il_idle_timeout_secs }}"
+    status_url: "{{ il_base_url }}/periodic-backup/status?name={{ il_db | urlencode }}&taskId={{ cb_task_ids[il_db ~ '/' ~ il_task] }}"
+  tasks:
+    - name: Start outside a startup hold (an earlier scenario may have just restarted the server)
+      ansible.builtin.include_tasks: ../common/wait_hold.yml
+      vars: { cb_node: "{{ il_node }}" }
+
+    - name: Pick fresh backup folders
+      ansible.builtin.set_fact:
+        il_path: "/backups/idle-db-loaded-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}/"
+        il_path_new: "/backups/idle-db-loaded-{{ lookup('pipe', 'date -u +%Y%m%d-%H%M%S') }}-new/"
+
+    - name: Fresh database
+      ansible.builtin.include_tasks: ../common/fresh_db.yml
+      vars: { cb_seed_docs: 1000 }
+
+    # --- step 1 ---
+    - name: Step 1 -- the slot
+      ansible.builtin.include_tasks: ../common/next_slot.yml
+      vars: { cb_every_min: 1, cb_min_lead_secs: "{{ il_lead_secs }}" }
+
+    - name: Step 1 -- create the task (full at {{ cb_slot }} UTC)
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_task: "{{ il_task }}"
+        cb_full_cron: "{{ cb_slot_cron }}"
+        cb_local_path: "{{ il_path }}"
+
+    - name: Step 1 -- wait until the database is idle
+      ansible.builtin.include_tasks: ../common/wait_idle.yml
+
+    - name: Step 1 -- still idle 15 s before the slot (otherwise the step proves nothing)
+      ansible.builtin.include_tasks: ../common/sleep_until.yml
+      vars: { cb_until: "{{ cb_slot }}", cb_offset_secs: -15 }
+
+    - name: Step 1 -- is it loaded?
+      ansible.builtin.uri:
+        url: "{{ il_base_url }}/debug/is-loaded?name={{ il_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: il_loaded
+      failed_when: il_loaded.json.IsLoaded
+
+    # --- step 2 ---
+    - name: Step 2 -- the status moves past the slot
+      ansible.builtin.uri:
+        url: "{{ status_url }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: il_status
+      until: (il_status.json.Status.LastFullBackupInternal | default('', true))[:19] >= cb_slot
+      retries: "{{ il_slot_timeout_secs | int // 5 + 3 }}"
+      delay: 5
+
+    - name: Step 2 -- the database was loaded for it
+      ansible.builtin.uri:
+        url: "{{ il_base_url }}/debug/is-loaded?name={{ il_db | urlencode }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: il_loaded2
+
+    - name: Step 2 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ il_db }}", --since, "{{ cb_slot }}"] }
+
+    - name: Step 2 -- loaded, Started then Completed, no error
+      ansible.builtin.assert:
+        that:
+          - il_loaded2.json.IsLoaded
+          - started | length == 1
+          - completed | length == 1
+          - started[0].FirstTime <= completed[0].FirstTime
+          - (il_status.json.Status.Error | default({}, true)).Exception | default(none) is none
+        fail_msg: "loaded={{ il_loaded2.json.IsLoaded }}; Started {{ started | length }}, Completed {{ completed | length }}; status error {{ il_status.json.Status.Error }}"
+      vars:
+        started: "{{ cb_log.Entries | selectattr('Category', 'equalto', 'Started') | list }}"
+        completed: "{{ cb_log.Entries | selectattr('Category', 'equalto', 'Completed') | list }}"
+
+    # --- step 3 ---
+    - name: Step 3 -- it unloads again
+      ansible.builtin.include_tasks: ../common/wait_idle.yml
+
+    # --- step 4 ---
+    - name: Step 4 -- edit the task -- full {{ il_edit_cron }}, new folder
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_task: "{{ il_task }}"
+        cb_full_cron: "{{ il_edit_cron }}"
+        cb_local_path: "{{ il_path_new }}"
+
+    - name: Step 4 -- the new slot
+      ansible.builtin.set_fact:
+        il_slot2: "{{ task_info.NextBackup.DateTime[:19] }}"
+
+    - name: Step 4 -- the status moves past {{ il_slot2 }}
+      ansible.builtin.uri:
+        url: "{{ status_url }}"
+        client_cert: "{{ cert_dir }}/client.pem"
+        ca_path: "{{ cert_ca_crt }}"
+      register: il_status
+      until: (il_status.json.Status.LastFullBackupInternal | default('', true))[:19] >= il_slot2
+      retries: "{{ (il_slot_timeout_secs | int + 660) // 5 }}"
+      delay: 5
+
+    - name: Step 4 -- list both folders
+      ansible.builtin.shell: |
+        for d in {{ il_path }} {{ il_path_new }}; do echo "== $d"; docker exec {{ il_node }} find "$d" -type f -name '*.ravendb-*-backup' -printf '%P\n' 2>/dev/null | sort; done
+      register: il_files
+      changed_when: false
+
+    # The edit loads the database; if the slot comes less than Backup.DatabaseLoadedGracePeriodInSec (60 s)
+    # later, the backup waits for it and is stamped with its real start -- still inside the slot's window.
+    - name: Step 4 -- one full in the old folder (step 2), one in the new folder in {{ il_slot2 }}'s window
+      vars:
+        old: "{{ il_files.stdout.split('== ' ~ il_path_new)[0].splitlines()[1:] }}"
+        new: "{{ il_files.stdout.split('== ' ~ il_path_new)[1].splitlines()[1:] }}"
+        stamp: "{{ (new | first | default('0000-00-00-00-00-00'))[:19] }}"
+        stamp_utc: "{{ stamp[:10] ~ 'T' ~ stamp[11:19] | replace('-', ':') }}"
+        window_end: "{{ lookup('pipe', 'date -u -d \"' ~ il_slot2 ~ 'Z + ' ~ il_slot_timeout_secs ~ ' sec\" +%FT%T') }}"
+      ansible.builtin.assert:
+        that:
+          - old | length == 1
+          - new | length == 1
+          - stamp_utc >= il_slot2 and stamp_utc < window_end
+        fail_msg: "{{ il_files.stdout_lines }} (want one file in each, the new one stamped in {{ il_slot2 }} .. {{ window_end }})"
+
+    # --- step 5 ---
+    # Saving the task is a change of its own (the first incremental after it may run), so the check is
+    # on the slot after that one.  A 10-minute period lets the database unload between slots
+    # (Backup.KeepIdleDatabaseLoadedBeforeBackupInMin keeps it loaded only within 5 min of a backup).
+    - name: Step 5 -- full never again this year, an incremental at :{{ il_incr_minute }} every 10 min
+      ansible.builtin.include_tasks: ../common/backup_task.yml
+      vars:
+        cb_task: "{{ il_task }}"
+        cb_full_cron: "0 0 1 1 *"
+        cb_incr_cron: "{{ il_incr_minute }}-59/10 * * * *"
+        cb_local_path: "{{ il_path_new }}"
+
+    - name: Step 5 -- the slot after the first one
+      ansible.builtin.set_fact:
+        il_slot3: "{{ lookup('pipe', 'date -u -d \"' ~ task_info.NextBackup.DateTime[:19] ~ 'Z + 10 min\" +%FT%T') }}"
+
+    - name: Step 5 -- let the first slot pass
+      ansible.builtin.include_tasks: ../common/sleep_until.yml
+      vars: { cb_until: "{{ task_info.NextBackup.DateTime[:19] }}", cb_offset_secs: 90 }
+
+    - name: Step 5 -- wait until the database is idle
+      ansible.builtin.include_tasks: ../common/wait_idle.yml
+
+    - name: Step 5 -- sleep until 15 s before {{ il_slot3 }}
+      ansible.builtin.include_tasks: ../common/sleep_until.yml
+      vars: { cb_until: "{{ il_slot3 }}", cb_offset_secs: -15 }
+
+    - name: Step 5 -- watch from 15 s before the slot to {{ il_stay_idle_secs }} s after it
+      ansible.builtin.shell: |
+        end=$(( $(date -u -d "{{ il_slot3 }}Z" +%s) + {{ il_stay_idle_secs }} ))
+        while [ "$(date -u +%s)" -lt "$end" ]; do
+          curl -sf --cert {{ cert_dir }}/client.pem --cacert {{ cert_ca_crt }} \
+            "{{ il_base_url }}/debug/is-loaded?name={{ il_db | urlencode }}" | grep -Eq '"IsLoaded": ?true' \
+            && { echo "loaded at $(date -u +%FT%T)"; exit 0; }
+          sleep 2
+        done
+        echo "stayed idle"
+      register: il_watch
+      changed_when: false
+
+    - name: Step 5 -- decision log
+      ansible.builtin.include_tasks: ../common/read_log.yml
+      vars: { cb_log_args: [--db, "{{ il_db }}", --since, "{{ il_slot3 }}"] }
+
+    - name: Step 5 -- stayed idle; the incremental was skipped, nothing ran
+      ansible.builtin.assert:
+        that:
+          - il_watch.stdout == 'stayed idle'
+          - cb_log.Entries | selectattr('Detail', 'equalto', 'NoChanges') | list | length > 0
+          - cb_log.Entries | selectattr('Category', 'in', ['Started', 'Completed', 'Failed']) | list | length == 0
+        fail_msg: "{{ il_watch.stdout }}; see the decision log above"
+        success_msg: "PASS -- loaded and backed up at the slot, unloaded after, new schedule and folder used, an empty incremental left it idle"
+
+    - name: Teardown (only after a pass)
+      ansible.builtin.include_tasks: ../common/teardown.yml
+      vars:
+        cb_node: "{{ il_node }}"
+        cb_teardown_dbs: "{{ [il_db] }}"

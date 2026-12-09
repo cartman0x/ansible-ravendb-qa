@@ -1,0 +1,23 @@
+# scenarios/centralized-backup/delay_running_backup/vars.yml -- inputs for delay_running_backup.yml.
+# Every key can be overridden with -e on the command line.
+
+# Any node of the cluster; the database is placed on every node (the test case uses 3: NODES=3 ../run.sh).
+dr_node: "1a"
+dr_db: delay_running_backup
+dr_task: delay-running-backup
+
+# A long backup: 20k x 2 KB random documents back up to ~26 MB; to a throttled FTP server (common/ftp_server.yml).
+# ~180 s at 144000 B/s.
+dr_seed_docs: 20000
+dr_ftp_rate: 144000
+
+# The task's schedule: due several times during the delay.
+dr_cron: "*/2 * * * *"
+
+# The delay (the test case says 1 hour; shorter keeps the run short -- any length tests the same).
+dr_delay_min: 6
+
+# After the delay ends, the backup must start within this (one runner tick + slack).
+dr_after_delay_secs: 90
+
+dr_base_url: "https://{{ dr_node }}.{{ ravendb_domain }}"
