@@ -9,7 +9,8 @@ docker_image: docker.io/geerlingguy/docker-ubuntu2204-ansible:latest
 
 ansible_python_interpreter: /usr/bin/python3
 
-ravendb_domain: ravendb.test
+# RAVENDB_DOMAIN overrides it (e.g. hubsink.test, the domain the lab certs cover).
+ravendb_domain: "{{ lookup('env', 'RAVENDB_DOMAIN') or 'ravendb.test' }}"
 rdb_version: 7.2.2
 
 # CERT_DIR overrides it (remote.sh rewrites this line on the lab machine).

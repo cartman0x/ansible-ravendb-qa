@@ -21,6 +21,7 @@ Exit 0 on success, 1 on any failed write (all threads stop at the first failure)
 """
 
 import argparse
+import base64
 import os
 import sys
 import threading
@@ -61,7 +62,9 @@ class Loader:
     def _body(self, v):
         body = {"v": v, "@metadata": {"@collection": self.a.collection}}
         if self.a.pad_bytes:
-            body["pad"] = self.pad
+            # --random-pad: incompressible, so a backup of the data is as big as the data.
+            body["pad"] = (base64.b64encode(os.urandom(self.a.pad_bytes * 3 // 4)).decode()
+                           if self.a.random_pad else self.pad)
         return body
 
     def _puts(self, doc_ids, first, last):
@@ -162,6 +165,8 @@ def parse_args(argv=None):
                    help="PUTs per /bulk_docs request (docs with few revisions share a request)")
     p.add_argument("--pad-bytes", type=int, default=0,
                    help="add a 'pad' string of this many bytes to every revision body")
+    p.add_argument("--random-pad", action="store_true",
+                   help="random (incompressible) pad instead of 'xxx...'")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--progress-secs", type=float, default=10)
     p.add_argument("--domain", default="hubsink.test")
