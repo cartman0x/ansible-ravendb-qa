@@ -8,7 +8,7 @@ fo_task: failover-backup
 
 # Backup.MoveToNewResponsibleNodeGracePeriodInMin during the test (default 30; set on every node here,
 # removed again at the end).
-fo_grace_min: 5
+fo_grace_min: 2
 
 fo_full_cron: "*/10 * * * *"
 fo_incr_cron: "*/2 * * * *"
@@ -16,5 +16,6 @@ fo_incr_cron: "*/2 * * * *"
 # The new node's first backup must start within this many seconds after it takes over ("about 1 minute").
 fo_first_backup_secs: 120
 
-# The startup hold after the settings restart (Backup.ServerStartupGracePeriodInSec, default 300).
-fo_hold_secs: 300
+# The startup hold set with the grace period (Backup.ServerStartupGracePeriodInSec; default 300): shorter,
+# as this scenario only waits it out.  The restore removes it again.
+fo_hold_secs: 60

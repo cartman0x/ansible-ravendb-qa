@@ -56,11 +56,11 @@
         pn_tags: "{{ pn_topo.json.Topology.Members.keys() | list | sort }}"
       failed_when: pn_topo.json.Topology.Members | length < 3 or pn_pinned not in pn_topo.json.Topology.Members
 
-    - name: Grace period {{ pn_grace_min }} min on every node; restart them
+    - name: Grace period {{ pn_grace_min }} min, startup hold {{ pn_hold_secs }} s on every node; restart them
       ansible.builtin.include_tasks: ../common/server_settings.yml
       loop: "{{ nodes }}"
       loop_control: { loop_var: cb_node }
-      vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: "{{ pn_grace_min | int }}" } }
+      vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: "{{ pn_grace_min | int }}", Backup.ServerStartupGracePeriodInSec: "{{ pn_hold_secs | int }}" } }
 
     - name: Run, always start the stopped node and restore the setting
       block:
@@ -179,11 +179,11 @@
             container: "{{ down }}"
             command: systemctl start ravendb
 
-        - name: Restore the default grace period; restart every node
+        - name: Restore the default grace period and startup hold; restart every node
           ansible.builtin.include_tasks: ../common/server_settings.yml
           loop: "{{ nodes }}"
           loop_control: { loop_var: cb_node }
-          vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: null } }
+          vars: { cb_settings: { Backup.MoveToNewResponsibleNodeGracePeriodInMin: null, Backup.ServerStartupGracePeriodInSec: null } }
 
     - name: Teardown (only after a pass)
       ansible.builtin.include_tasks: ../common/teardown.yml

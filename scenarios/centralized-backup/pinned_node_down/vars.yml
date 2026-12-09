@@ -21,4 +21,4 @@ pn_grace_min: 8
 pn_no_move_secs: 60
 
 pn_past_slot_secs: 90
-pn_hold_secs: 300
+pn_hold_secs: 60
